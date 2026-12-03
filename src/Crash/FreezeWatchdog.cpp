@@ -21,6 +21,20 @@ namespace Crash::FreezeWatchdog
 		std::atomic<bool> g_saveLoading{ false };
 		std::atomic<bool> g_loadingMenu{ false };
 		std::atomic<bool> g_started{ false };
+		std::atomic<bool> g_requireForeground{ true };
+
+		bool always_active() noexcept
+		{
+			if (REL::Module::IsVR()) {
+				return true;
+			}
+			if (const auto ini = RE::INISettingCollection::GetSingleton()) {
+				if (const auto setting = ini->GetSetting("bAlwaysActive:General"sv)) {
+					return setting->GetBool();
+				}
+			}
+			return false;
+		}
 
 		std::uint64_t to_ms(const FILETIME& a_ft) noexcept
 		{
@@ -207,12 +221,13 @@ namespace Crash::FreezeWatchdog
 				const bool busy = procMsPerS > baseline * 2 + BUSY_MARGIN_MS_PER_S;
 				const bool loading = g_saveLoading || g_loadingMenu;
 				const auto threshold = (busy || loading) ? busyMs : idleMs;
+				const bool foreground = game_is_foreground();
 				if (!logged) {
 					logged = true;
 					logger::info("Main thread stalled {} s: process CPU {} ms/s (baseline {}), {}, loading {}, foreground {}, threshold {} s"sv,
-						stall / 1000, procMsPerS, baseline, busy ? "busy" : "idle", loading, game_is_foreground(), threshold / 1000);
+						stall / 1000, procMsPerS, baseline, busy ? "busy" : "idle", loading, foreground, threshold / 1000);
 				}
-				if (stall < threshold || !game_is_foreground()) {
+				if (stall < threshold || (g_requireForeground.load() && !foreground)) {
 					continue;
 				}
 
@@ -234,12 +249,13 @@ namespace Crash::FreezeWatchdog
 				}
 				const auto context = std::format(
 					"FREEZE DUMP ({}): the main thread (id {}) has not run a queued task for {} s\n"
-					"Game window in foreground: yes\n"
+					"Game window in foreground: {}\n"
 					"Loading: save load {}, loading menu {}\n"
 					"Process CPU while stalled: {} ms/s against a healthy baseline of {} ms/s ({})\n"
 					"Main thread CPU while stalled: {} over {} s\n"
 					"Threshold applied: {} s ({})",
 					how, g_mainThread.load(), stall / 1000,
+					foreground ? "yes" : "no (always-active/VR)",
 					g_saveLoading.load() ? "in progress" : "no", g_loadingMenu.load() ? "open" : "closed",
 					procMsPerS, baseline, busy ? "busy: compiling, loading or spinning" : "idle: likely a deadlock",
 					mainCpu, sample / 1000,
@@ -260,6 +276,7 @@ namespace Crash::FreezeWatchdog
 		if (!cfg.enableFreezeDetection || g_started.exchange(true)) {
 			return;
 		}
+		g_requireForeground = !always_active();
 		g_lastBeat = awake_ms();
 		try {
 			std::thread([]() {
@@ -274,7 +291,8 @@ namespace Crash::FreezeWatchdog
 			g_started = false;
 			return;
 		}
-		logger::info("Freeze detection enabled (idle {} s, busy {} s)"sv, cfg.freezeThresholdSeconds, cfg.freezeBusyThresholdSeconds);
+		logger::info("Freeze detection enabled (idle {} s, busy {} s, foreground required: {})"sv,
+			cfg.freezeThresholdSeconds, cfg.freezeBusyThresholdSeconds, g_requireForeground.load());
 	}
 
 	void SetLoading(bool a_loading) noexcept
