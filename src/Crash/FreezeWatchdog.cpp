@@ -74,8 +74,8 @@ namespace Crash::FreezeWatchdog
 		{
 			g_outstanding = true;
 			SKSE::GetTaskInterface()->AddTask([]() {
-				if (const auto id = ::GetCurrentThreadId(); g_mainThread.exchange(id) != id) {
-					logger::info("Freeze watchdog: queued tasks run on thread {}"sv, id);
+				if (const auto id = ::GetCurrentThreadId(); g_mainThread.exchange(id) == 0) {
+					logger::info("Freeze watchdog: first heartbeat on thread {}"sv, id);
 				}
 				const auto ui = RE::UI::GetSingleton();
 				g_loadingMenu = ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
