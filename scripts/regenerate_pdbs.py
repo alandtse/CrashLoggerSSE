@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
 Trigger PdbGen.java in the already-open Ghidra session for each Skyrim runtime, via
-GhidrAssistMCP's local MCP server -- no Claude Code involved, just the MCP protocol
-directly. Requires Ghidra running with GhidrAssistMCP loaded and the runtime programs
-already open and analyzed (see RUNTIMES in package_skyrim_pdbs.py for program_name).
+GhidrAssistMCP's local MCP server (3.1.0 or later, Streamable HTTP) -- no Claude Code
+involved, just the MCP protocol directly. Requires Ghidra running with GhidrAssistMCP
+loaded, its run_script tool enabled (Configuration tab; off by default), and the runtime
+programs already open and analyzed (see RUNTIMES in package_skyrim_pdbs.py for program_name).
 
 Skips a runtime whose Program hasn't changed (Ghidra's own modification counter, which
 tracks every in-memory edit regardless of save state) since its last successful regen
@@ -12,7 +13,7 @@ here, and whose source PDB still exists -- pass --force to regenerate anyway.
 This only regenerates; it does not stage/package/upload -- run package_skyrim_pdbs.py
 afterward (or use its --regenerate flag to chain both).
 
-Requires: pip install mcp
+Requires: pip install "mcp>=2"
 """
 
 import argparse
@@ -23,12 +24,13 @@ import re
 import sys
 
 from mcp import ClientSession
-from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamable_http_client
 
 from package_skyrim_pdbs import RUNTIMES, load_state, save_state
 
 DEFAULT_MCP_URL = os.environ.get("GHIDRA_MCP_URL", "http://localhost:8080/mcp")
-POLL_INTERVAL_SECONDS = 3
+# get_task_status blocks up to this long per call for the task to finish (server max 60).
+STATUS_WAIT_SECONDS = 30
 SCRIPT_TIMEOUT_SECONDS = 300
 # Bounds each individual MCP request -- SCRIPT_TIMEOUT_SECONDS only bounds our own polling
 # loop, not a single hung call, which would otherwise block the run indefinitely.
@@ -57,25 +59,30 @@ async def regenerate_one(session, key, cfg, state, force):
             and os.path.isfile(cfg["src_pdb"])):
         return (key, True, f"{program}: unchanged since last regen (mod #{modnum}), skipped")
 
-    run_result = await session.call_tool("scripts", {
-        "action": "run",
+    run_result = await session.call_tool("run_script", {
         "name": "PdbGen.java",
         "program_name": program,
         "timeout_seconds": SCRIPT_TIMEOUT_SECONDS,
     })
     run_text = text_of(run_result)
-    match = re.search(r"task submitted:\s*([0-9a-fA-F-]+)", run_text)
+    if run_result.isError:
+        return (key, False, f"{program}: run_script failed: {run_text[:300]}")
+    match = re.search(r"(?:task submitted:|Task ID:)\s*([0-9a-fA-F-]+)", run_text, re.I)
     if not match:
         return (key, False, f"could not read task_id from: {run_text[:300]}")
     task_id = match.group(1)
 
-    for _ in range(SCRIPT_TIMEOUT_SECONDS // POLL_INTERVAL_SECONDS):
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
-        status_result = await session.call_tool("get_task_status", {"task_id": task_id})
+    for _ in range(SCRIPT_TIMEOUT_SECONDS // STATUS_WAIT_SECONDS + 1):
+        status_result = await session.call_tool(
+            "get_task_status", {"task_id": task_id, "wait_seconds": STATUS_WAIT_SECONDS},
+            read_timeout_seconds=STATUS_WAIT_SECONDS + MCP_READ_TIMEOUT_SECONDS)
         status_text = text_of(status_result)
-        if "Status: RUNNING" in status_text or "Status: PENDING" in status_text:
+        # An unfinished task answers with a structured handle; a finished one with the script output.
+        status = (status_result.structuredContent or {}).get("status")
+        if status in ("pending", "running"):
             continue
-        if "exited with code" in status_text or "[PDBGEN] FAILED" in status_text:
+        if (status_result.isError or "exited with code" in status_text
+                or "[PDBGEN] FAILED" in status_text):
             return (key, False, f"{program}: pdbgen failed, see task {task_id}")
         pdb_size = re.search(r"PDB file size:\s*(.+)", status_text)
         if not pdb_size or "not found" in pdb_size.group(1):
@@ -92,9 +99,14 @@ async def regenerate_one(session, key, cfg, state, force):
 
 async def regenerate(runtime_keys, mcp_url, force):
     state = load_state()
-    async with sse_client(mcp_url) as (read, write):
+    async with streamable_http_client(mcp_url) as (read, write):
         async with ClientSession(read, write, read_timeout_seconds=MCP_READ_TIMEOUT_SECONDS) as session:
             await session.initialize()
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            if "run_script" not in tools:
+                print("GhidrAssistMCP does not expose run_script: enable it in the plugin's "
+                      "Configuration tab (script tools are off by default).")
+                return [(key, False, "run_script unavailable") for key in runtime_keys]
             results = []
             for key in runtime_keys:
                 cfg = RUNTIMES[key]

@@ -87,7 +87,7 @@ def sha256_of(path):
 #   consumer_name  : filename DIA looks for inside Data/SKSE/Plugins/ (the exe's basename + .pdb)
 #   display_name   : shown in the FOMOD option list and used in the version string
 #   game_version   : gameDependency threshold -- MUST stay ordered highest-to-lowest below
-#   program_name   : Ghidra project path passed to scripts.run (regenerate_pdbs.py)
+#   program_name   : Ghidra project path passed to run_script (regenerate_pdbs.py)
 # Source from the game root (PdbGen's output dir), not Data/SKSE/Plugins/ -- those are
 # stale prior deploys. "se" (1.5.97) has no distinct source file; verify the right build
 # is behind the plain SkyrimSE.exe import before packaging.
