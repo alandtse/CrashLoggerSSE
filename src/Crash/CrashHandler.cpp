@@ -28,6 +28,15 @@
 #include <vmaware.hpp>
 #include <wincrypt.h>
 #undef debug  // avoid conflict with vmaware.hpp debug
+
+#if defined(__clang__) && defined(_MSC_VER) && defined(_M_X64)
+// clang-cl declares __sidt but leaves it unresolved instead of emitting the SIDT instruction.
+extern "C" void __sidt(void* a_idtr)
+{
+	__asm__ __volatile__("sidt %0" : "=m"(*reinterpret_cast<unsigned char (*)[10]>(a_idtr)));
+}
+#endif
+
 using namespace vr;
 
 namespace Crash

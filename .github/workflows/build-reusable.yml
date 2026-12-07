@@ -13,7 +13,7 @@ on:
         description: 'CMake preset to use for build'
         type: string
         required: false
-        default: 'Release-MSVC'
+        default: 'Release-Clang'
       version:
         description: 'Version string for the build'
         type: string
@@ -90,6 +90,20 @@ jobs:
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
+      - name: Setup MSVC and LLVM toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure LLVM is on PATH for Clang presets
+        if: contains(inputs.preset, 'Clang')
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) {
+            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
       - name: Run CMake with vcpkg.json manifest
         uses: lukka/run-cmake@5d55ea7949e25f69f0ecb516d8d572297e03a956 # v10
         with:
@@ -145,7 +159,10 @@ jobs:
         run: |
           $version = "${{ steps.project_version.outputs.version }}"
           $artifactName = "CrashLogger_$version"
-          $artifactPath = "build/release-msvc/CrashLogger_$version.7z"
+          $presets = Get-Content CMakePresets.json | ConvertFrom-Json
+          $presetObj = $presets.configurePresets | Where-Object { $_.name -eq "${{ inputs.preset }}" }
+          $binaryDir = if ($presetObj -and $presetObj.binaryDir) { $presetObj.binaryDir -replace '\$\{sourceDir\}/', '' } else { "build/release-msvc" }
+          $artifactPath = "$binaryDir/CrashLogger_$version.7z"
           echo "artifact-name=$artifactName" >> $env:GITHUB_OUTPUT
           echo "artifact-path=$artifactPath" >> $env:GITHUB_OUTPUT
 
