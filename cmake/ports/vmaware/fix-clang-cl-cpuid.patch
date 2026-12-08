@@ -1,8 +1,7 @@
 diff --git a/src/vmaware.hpp b/src/vmaware.hpp
 --- a/src/vmaware.hpp
 +++ b/src/vmaware.hpp
-@@ -10520,6 +10520,11 @@
-
+@@ -10522,5 +10522,10 @@
  // check if cpuid is supported
  bool VM::core::cpuid_supported = []() -> bool {
 +#if defined(__clang__) && defined(_MSC_VER)
