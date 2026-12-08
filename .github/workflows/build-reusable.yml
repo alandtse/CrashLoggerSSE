@@ -95,6 +95,11 @@ jobs:
         with:
           arch: x64
 
+      - name: Restore VCPKG_ROOT after the MSVC environment step
+        shell: pwsh
+        run: |
+          "VCPKG_ROOT=${{ steps.runvcpkg.outputs.RUNVCPKG_VCPKG_ROOT_OUT }}" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Ensure LLVM is on PATH for Clang presets
         if: contains(inputs.preset, 'Clang')
         shell: pwsh
