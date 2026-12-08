@@ -241,7 +241,6 @@ check_ipo_supported(RESULT USE_IPO OUTPUT IPO_OUTPUT)
 if(USE_IPO)
         set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
 else()
-        # Do not leave the project-level IPO default enabled when this compiler does not support it.
         set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
         message(WARNING "Interprocedural optimizations are not supported.")
 endif()
