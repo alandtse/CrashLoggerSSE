@@ -12,7 +12,7 @@ SKSE/SKSEVR plugin that generates crash logs when the game Just Works™.
 	* Add the environment variable `VCPKG_ROOT` with the value as the path to the folder containing vcpkg
 * [Visual Studio Community 2022 or Visual Studio 2026](https://visualstudio.microsoft.com/)
 	* Desktop development with C++ and the x64/x86 MSVC tools
-	* If selecting a side-by-side MSVC toolset, install its matching ATL component; the PDB handler requires ATL headers.
+	* The ATL component for each MSVC toolset you build with, including the default one (a Recommended component of the workload); the PDB handler requires ATL headers.
 * [CommonLibSSE-NG](https://github.com/CharmedBaryon/CommonLibSSE-NG)
 
 
@@ -38,7 +38,9 @@ cmake --preset Release-MSVC
 cmake --build --preset Release-MSVC --target CrashLogger --parallel 4
 ```
 
-If `SkyrimPluginTargets` is set, the build also copies the compiled DLL/PDB to `${SkyrimPluginTargets}/SKSE/Plugins/`. Clear that environment variable if you do not want the build to deploy to your game folders.
+The preset always uses `build/release-msvc`, and CMake keeps the compiler it found there on first configure. Delete that folder before configuring with a different toolset.
+
+If `SkyrimPluginTargets` is set, the build also copies the compiled DLL/PDB to `${SkyrimPluginTargets}/SKSE/Plugins/`. CMake reads it when configuring, so clear it before configuring if you do not want the build to deploy to your game folders, and reconfigure an existing build folder after changing it.
 ## License
 [GPL-3.0-or-later](COPYING) WITH [Modding Exception AND GPL-3.0 Linking Exception (with Corresponding Source)](EXCEPTIONS.md).
 Specifically, the Modded Code is Skyrim (and its variants) and Modding Libraries include [SKSE](https://skse.silverlock.org/), Commonlib (and variants), and Windows.
