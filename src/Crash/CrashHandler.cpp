@@ -4,6 +4,7 @@
 #include "Crash/Breadcrumb.h"
 #include "Crash/CommonHeader.h"
 #include "Crash/CppException.h"
+#include "Crash/FileHash.h"
 #include "Crash/GameState.h"
 #include "Crash/Introspection/Introspection.h"
 #include "Crash/Introspection/RelevantObjectsSimplifier.h"
@@ -415,91 +416,6 @@ namespace Crash
 			SectionBuffer(std::string section_name) :
 				name(std::move(section_name)) {}
 		};
-
-		[[nodiscard]] std::string get_file_md5(const std::filesystem::path& filepath)
-		{
-			const auto get_error_message = [](DWORD error) -> std::string {
-				if (error == 0)
-					return "No error";
-
-				LPSTR messageBuffer = nullptr;
-				const auto size = FormatMessageA(
-					FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-					nullptr, error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-					reinterpret_cast<LPSTR>(&messageBuffer), 0, nullptr);
-
-				if (size == 0) {
-					return fmt::format("Error {:#x}", error);
-				}
-
-				std::string message(messageBuffer, size);
-				LocalFree(messageBuffer);
-
-				// Remove trailing newlines
-				while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
-					message.pop_back();
-				}
-
-				return fmt::format("Error {:#x}: {}", error, message);
-			};
-
-			try {
-				std::ifstream file(filepath, std::ios::binary);
-				if (!file) {
-					const auto error = GetLastError();
-					return fmt::format("<file not accessible - {}>", get_error_message(error));
-				}
-
-				HCRYPTPROV hProv = 0;
-				HCRYPTHASH hHash = 0;
-
-				if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
-					const auto error = GetLastError();
-					return fmt::format("<CryptAcquireContext failed - {}>", get_error_message(error));
-				}
-
-				if (!CryptCreateHash(hProv, CALG_MD5, 0, 0, &hHash)) {
-					const auto error = GetLastError();
-					CryptReleaseContext(hProv, 0);
-					return fmt::format("<CryptCreateHash failed - {}>", get_error_message(error));
-				}
-
-				constexpr size_t BUFSIZE = 8192;
-				char buffer[BUFSIZE];
-				while (file.read(buffer, BUFSIZE) || file.gcount() > 0) {
-					if (!CryptHashData(hHash, reinterpret_cast<BYTE*>(buffer),
-							static_cast<DWORD>(file.gcount()), 0)) {
-						const auto error = GetLastError();
-						CryptDestroyHash(hHash);
-						CryptReleaseContext(hProv, 0);
-						return fmt::format("<CryptHashData failed - {}>", get_error_message(error));
-					}
-				}
-
-				DWORD dwHashLen = 16;  // MD5 is always 16 bytes
-				BYTE hash[16];
-				if (!CryptGetHashParam(hHash, HP_HASHVAL, hash, &dwHashLen, 0)) {
-					const auto error = GetLastError();
-					CryptDestroyHash(hHash);
-					CryptReleaseContext(hProv, 0);
-					return fmt::format("<CryptGetHashParam failed - {}>", get_error_message(error));
-				}
-
-				CryptDestroyHash(hHash);
-				CryptReleaseContext(hProv, 0);
-
-				std::stringstream ss;
-				ss << std::hex << std::setfill('0');
-				for (int i = 0; i < 16; ++i) {
-					ss << std::setw(2) << static_cast<unsigned>(hash[i]);
-				}
-				return ss.str();
-			} catch (const std::exception& e) {
-				return fmt::format("<exception: {}>", e.what());
-			} catch (...) {
-				return "<unknown exception>";
-			}
-		}
 
 		std::optional<std::size_t> get_register_value(const ::CONTEXT& a_context, ZydisRegister reg)
 		{
@@ -919,6 +835,7 @@ namespace Crash
 				std::string name;
 				std::optional<REL::Version> version;
 				std::optional<std::string> version_str;  // fallback raw/string version
+				std::string md5;
 			};
 
 			std::vector<PluginInfo> plugins;
@@ -939,6 +856,7 @@ namespace Crash
 								plugins.push_back({ std::string(m), std::nullopt, std::nullopt });
 							}
 						}
+						plugins.back().md5 = Crash::FileHash::CachedMd5(filename);
 					}
 				} catch (const std::exception& e) {
 					a_log.critical("Skipping module {}:{}"sv, m, e.what());
@@ -969,11 +887,11 @@ namespace Crash
 						}
 						return ""s;
 					}();
-					a_log.critical("\t{}{}"sv, p.name, ver);
+					a_log.critical("\t{}{} md5:{}"sv, p.name, ver, p.md5);
 				} else if (p.version_str) {
-					a_log.critical("\t{} v{}"sv, p.name, *p.version_str);
+					a_log.critical("\t{} v{} md5:{}"sv, p.name, *p.version_str, p.md5);
 				} else {
-					a_log.critical("\t{}"sv, p.name);
+					a_log.critical("\t{} md5:{}"sv, p.name, p.md5);
 				}
 			}
 		}
@@ -1281,7 +1199,7 @@ namespace Crash
 				wchar_t exePath[MAX_PATH];
 				if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
 					const std::filesystem::path exe_path(exePath);
-					const auto hash = get_file_md5(exe_path);
+					const auto hash = Crash::FileHash::CachedMd5(exe_path);
 					a_log.critical("\tExecutable MD5: {}"sv, hash);
 
 					// Also get file size and timestamp
