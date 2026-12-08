@@ -1508,6 +1508,7 @@ next_label:;
 				a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0,
 				a_exception && a_exception->ExceptionRecord ? reinterpret_cast<std::uintptr_t>(a_exception->ExceptionRecord->ExceptionAddress) : 0);
 			Crash::FreezeWatchdog::StopForCrash();
+			const bool faultInSymbolLookup = Crash::PDB::BeginCrashReport();
 			const auto faultTicks = Crash::ModelDemandTracker::now_ticks();
 
 			// Install the SEH-to-C++ exception translator
@@ -1599,6 +1600,9 @@ next_label:;
 
 				// Use common header logging function for crash info
 				log_common_header_info(*log, ""sv, "CRASH TIME:"sv);
+				if (faultInSymbolLookup) {
+					log->critical("Symbol names are omitted: the crash happened inside a Crash Logger symbol lookup."sv);
+				}
 				log->flush();
 
 				// Check for problematic modules early in crash log (for visibility in isolated crash log files)
@@ -1754,6 +1758,9 @@ next_label:;
 				print([&]() { print_plugins(*log); }, "print_plugins");
 				print([&]() { print_missing_masters(*log); }, "print_missing_masters", false);
 
+				if (!faultInSymbolLookup && Crash::PDB::LookupsDisabled()) {
+					log->critical("Some symbol names are omitted: a symbol lookup lock stayed busy."sv);
+				}
 				// Ensure all log data is written to disk before we try to open the file
 				log->flush();
 				handlerDone.store(true);
