@@ -58,6 +58,8 @@ set(sources
         src/Crash/Analysis.h
         src/Crash/CppException.cpp
         src/Crash/CppException.h
+        src/Crash/FileHash.cpp
+        src/Crash/FileHash.h
         src/Crash/CrashHandler.cpp
         src/Crash/CrashHandler.h
         src/Crash/ThreadDump.cpp
@@ -281,6 +283,7 @@ target_include_directories(${PROJECT_NAME}
 target_link_libraries(${PROJECT_NAME}
         PRIVATE
         Boost::stacktrace_basic
+        Bcrypt.lib
         Dbghelp.lib
         Winhttp.lib
         advapi32.lib
