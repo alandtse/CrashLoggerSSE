@@ -40,7 +40,9 @@
       "cacheVariables": {
         "CMAKE_CXX_FLAGS": "/permissive- /EHa -Wno-overloaded-virtual -Wno-delete-non-abstract-non-virtual-dtor $penv{CXXFLAGS}",
         "CMAKE_C_COMPILER": "clang-cl",
-        "CMAKE_CXX_COMPILER": "clang-cl"
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER": "lld-link",
+        "CMAKE_LINKER_TYPE": "LLD"
       },
       "vendor": {
         "microsoft.com/VisualStudioSettings/CMake/1.0": {
