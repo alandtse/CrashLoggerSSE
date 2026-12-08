@@ -12,7 +12,7 @@ here, and whose source PDB still exists -- pass --force to regenerate anyway.
 This only regenerates; it does not stage/package/upload -- run package_skyrim_pdbs.py
 afterward (or use its --regenerate flag to chain both).
 
-Requires: pip install mcp
+Requires: pip install "mcp>=2"
 """
 
 import argparse
@@ -21,18 +21,34 @@ import datetime
 import os
 import re
 import sys
+import time
 
 from mcp import ClientSession
-from mcp.client.sse import sse_client
+from mcp.client.streamable_http import streamable_http_client
 
 from package_skyrim_pdbs import RUNTIMES, load_state, save_state
 
 DEFAULT_MCP_URL = os.environ.get("GHIDRA_MCP_URL", "http://localhost:8080/mcp")
-POLL_INTERVAL_SECONDS = 3
+TASK_WAIT_SECONDS = 30
 SCRIPT_TIMEOUT_SECONDS = 300
 # Bounds each individual MCP request -- SCRIPT_TIMEOUT_SECONDS only bounds our own polling
 # loop, not a single hung call, which would otherwise block the run indefinitely.
-MCP_READ_TIMEOUT_SECONDS = 60
+MCP_READ_TIMEOUT_SECONDS = 90
+
+RUN_PDBGEN = r"""
+from ghidra.app.script import GhidraScriptUtil
+from java.io import PrintWriter, StringWriter
+script = GhidraScriptUtil.findScriptByName("PdbGen.java")
+if script is None:
+    print("[PDBGEN] FAILED: PdbGen.java is not on the Ghidra script path")
+else:
+    buf = StringWriter()
+    writer = PrintWriter(buf)
+    GhidraScriptUtil.getProvider(script).getScriptInstance(script, writer).execute(state, monitor, writer)
+    writer.flush()
+    keep = ("pdb:", "exited with code", "FAILED", "unknown error", "PDB file size")
+    print("\n".join(line for line in buf.toString().splitlines() if any(k in line for k in keep)))
+"""
 
 
 def text_of(result):
@@ -57,29 +73,31 @@ async def regenerate_one(session, key, cfg, state, force):
             and os.path.isfile(cfg["src_pdb"])):
         return (key, True, f"{program}: unchanged since last regen (mod #{modnum}), skipped")
 
-    run_result = await session.call_tool("scripts", {
-        "action": "run",
-        "name": "PdbGen.java",
+    started = time.time()
+    run_result = await session.call_tool("eval_python", {
+        "script": RUN_PDBGEN,
         "program_name": program,
         "timeout_seconds": SCRIPT_TIMEOUT_SECONDS,
     })
     run_text = text_of(run_result)
-    match = re.search(r"task submitted:\s*([0-9a-fA-F-]+)", run_text)
+    match = re.search(r'(?:Task ID:|"task_id"\s*:)\s*"?([0-9a-fA-F-]{36})', run_text)
     if not match:
         return (key, False, f"could not read task_id from: {run_text[:300]}")
     task_id = match.group(1)
 
-    for _ in range(SCRIPT_TIMEOUT_SECONDS // POLL_INTERVAL_SECONDS):
-        await asyncio.sleep(POLL_INTERVAL_SECONDS)
-        status_result = await session.call_tool("get_task_status", {"task_id": task_id})
+    for _ in range(SCRIPT_TIMEOUT_SECONDS // TASK_WAIT_SECONDS + 1):
+        status_result = await session.call_tool("get_task_status",
+                                                {"task_id": task_id, "wait_seconds": TASK_WAIT_SECONDS})
         status_text = text_of(status_result)
-        if "Status: RUNNING" in status_text or "Status: PENDING" in status_text:
+        if re.search(r'(?:Status:|status=|"status"\s*:)\s*"?(running|pending)', status_text, re.IGNORECASE):
             continue
-        if "exited with code" in status_text or "[PDBGEN] FAILED" in status_text:
-            return (key, False, f"{program}: pdbgen failed, see task {task_id}")
+        if re.search(r"exited with code|FAILED|unknown error|Traceback|\w+Error:", status_text):
+            return (key, False, f"{program}: pdbgen failed, see task {task_id}: {status_text[-300:]}")
         pdb_size = re.search(r"PDB file size:\s*(.+)", status_text)
         if not pdb_size or "not found" in pdb_size.group(1):
             return (key, False, f"{program}: no PDB produced, see task {task_id}")
+        if not os.path.isfile(cfg["src_pdb"]) or os.path.getmtime(cfg["src_pdb"]) < started:
+            return (key, False, f"{program}: {cfg['src_pdb']} was not rewritten, see task {task_id}")
         state.setdefault("runtimes", {})[key] = {
             "modification_number": modnum,
             "regenerated_at": datetime.datetime.now().isoformat(),
@@ -92,8 +110,8 @@ async def regenerate_one(session, key, cfg, state, force):
 
 async def regenerate(runtime_keys, mcp_url, force):
     state = load_state()
-    async with sse_client(mcp_url) as (read, write):
-        async with ClientSession(read, write, read_timeout_seconds=MCP_READ_TIMEOUT_SECONDS) as session:
+    async with streamable_http_client(mcp_url) as streams:
+        async with ClientSession(streams[0], streams[1], read_timeout_seconds=MCP_READ_TIMEOUT_SECONDS) as session:
             await session.initialize()
             results = []
             for key in runtime_keys:
