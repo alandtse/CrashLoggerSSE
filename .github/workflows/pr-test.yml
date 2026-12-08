@@ -39,6 +39,6 @@ jobs:
     permissions:
       contents: read
     with:
-      preset: Release-MSVC
+      preset: Release-Clang
       upload-artifact: false
     # No `secrets:` block — intentional: keeps fork PRs in a zero-secret context.

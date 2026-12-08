@@ -56,7 +56,7 @@ jobs:
       (needs.semantic-release.outputs.new_release_published == 'true' || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/build-reusable.yml
     with:
-      preset: Release-MSVC
+      preset: Release-Clang
       version: ${{ needs.semantic-release.outputs.new_release_version || inputs.version }}
       upload-artifact: true
       ref: main

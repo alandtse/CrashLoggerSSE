@@ -243,6 +243,7 @@ check_ipo_supported(RESULT USE_IPO OUTPUT IPO_OUTPUT)
 if(USE_IPO)
         set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
 else()
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
         message(WARNING "Interprocedural optimizations are not supported.")
 endif()
 
@@ -368,6 +369,7 @@ add_custom_target(build-time-make-directory ALL
         COMMAND ${CMAKE_COMMAND} -E make_directory "${ZIP_DIR}"
         "${ZIP_DIR}/SKSE/Plugins/"
 )
+add_dependencies(${PROJECT_NAME} build-time-make-directory)
 
 message("Copying mod into ${ZIP_DIR}.")
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD

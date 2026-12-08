@@ -86,7 +86,8 @@ namespace Crash::Introspection::SSE
 				std::string handleString;
 				if (a_skyrimVm) {
 					RE::BSFixedString handle;
-					const_cast<RE::SkyrimVM*>(a_skyrimVm)->GetVMRuntimeData().handlePolicy.ConvertHandleToString(obj->GetHandle(), handle);
+					const auto& handlePolicy = const_cast<RE::SkyrimVM*>(a_skyrimVm)->GetVMRuntimeData().handlePolicy;
+					static_cast<const RE::BSScript::IObjectHandlePolicy&>(handlePolicy).ConvertHandleToString(obj->GetHandle(), handle);
 					if (handle.c_str() && handle[0]) {
 						handleString = handle.c_str();
 					}
@@ -2250,7 +2251,7 @@ namespace Crash::Introspection::SSE
 					auto& objectRef = currentStackFrame->self;
 					if (objectRef.IsObject()) {
 						auto objectHandle = objectRef.GetObject().get()->GetHandle();
-						handlePolicy.ConvertHandleToString(objectHandle, objectInstanceString);
+						static_cast<const RE::BSScript::IObjectHandlePolicy&>(handlePolicy).ConvertHandleToString(objectHandle, objectInstanceString);
 						const auto handleString = std::string{ objectInstanceString };
 						const auto paranStart = handleString.find("(");
 						const auto paranEnd = handleString.rfind(")");
@@ -3435,3 +3436,15 @@ bool Crash::Introspection::was_introspected(const void* a_ptr) noexcept
 	auto it = detail::seen_objects.find(a_ptr);
 	return it != detail::seen_objects.end() && it->second.is_game_object;
 }
+
+#if defined(__clang__) && defined(_MSC_VER) && defined(_MSVC_STL_VERSION)
+// Clang-cl with /EHa leaves these MSVC STL variant-storage destructors undefined.
+namespace std
+{
+	template class _Variant_storage_<false, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::F4Polymorphic, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::Polymorphic, Crash::Introspection::detail::F4Polymorphic, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::Pointer, Crash::Introspection::detail::Polymorphic, Crash::Introspection::detail::F4Polymorphic, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+}
+#endif

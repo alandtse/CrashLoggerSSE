@@ -5,6 +5,7 @@
 #include "Crash/CommonHeader.h"
 #include "Crash/CppException.h"
 #include "Crash/FileHash.h"
+#include "Crash/FreezeWatchdog.h"
 #include "Crash/GameState.h"
 #include "Crash/Introspection/Introspection.h"
 #include "Crash/Introspection/RelevantObjectsSimplifier.h"
@@ -29,6 +30,15 @@
 #include <vmaware.hpp>
 #include <wincrypt.h>
 #undef debug  // avoid conflict with vmaware.hpp debug
+
+#if defined(__clang__) && defined(_MSC_VER) && defined(_M_X64)
+// clang-cl declares __sidt but leaves it unresolved instead of emitting the SIDT instruction.
+extern "C" void __sidt(void* a_idtr)
+{
+	__asm__ __volatile__("sidt %0" : "=m"(*reinterpret_cast<unsigned char (*)[10]>(a_idtr)));
+}
+#endif
+
 using namespace vr;
 
 namespace Crash
@@ -1497,6 +1507,7 @@ next_label:;
 			Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::HandlerEntered,
 				a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0,
 				a_exception && a_exception->ExceptionRecord ? reinterpret_cast<std::uintptr_t>(a_exception->ExceptionRecord->ExceptionAddress) : 0);
+			Crash::FreezeWatchdog::StopForCrash();
 			const auto faultTicks = Crash::ModelDemandTracker::now_ticks();
 
 			// Install the SEH-to-C++ exception translator

@@ -8,4 +8,7 @@ namespace Crash::FreezeWatchdog
 
 	// Tells the watchdog a save is loading, which uses the longer busy threshold.
 	void SetLoading(bool a_loading) noexcept;
+
+	// Stops freeze dumps for the rest of the session: the crash handler blocks the main thread while it logs.
+	void StopForCrash() noexcept;
 }
