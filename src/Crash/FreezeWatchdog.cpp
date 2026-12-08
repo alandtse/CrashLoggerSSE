@@ -17,6 +17,7 @@ namespace Crash::FreezeWatchdog
 
 		std::atomic<std::uint64_t> g_lastBeat{ 0 };
 		std::atomic<bool> g_outstanding{ false };
+		std::atomic<bool> g_crashing{ false };
 		std::atomic<DWORD> g_mainThread{ 0 };
 		std::atomic<bool> g_saveLoading{ false };
 		std::atomic<bool> g_loadingMenu{ false };
@@ -171,6 +172,9 @@ namespace Crash::FreezeWatchdog
 
 			for (;;) {
 				::Sleep(static_cast<DWORD>(POLL_MS));
+				if (g_crashing) {
+					return;
+				}
 				if (!g_outstanding) {
 					post_beat();
 				}
@@ -280,5 +284,10 @@ namespace Crash::FreezeWatchdog
 	void SetLoading(bool a_loading) noexcept
 	{
 		g_saveLoading = a_loading;
+	}
+
+	void StopForCrash() noexcept
+	{
+		g_crashing = true;
 	}
 }

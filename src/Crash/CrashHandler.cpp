@@ -4,6 +4,7 @@
 #include "Crash/Breadcrumb.h"
 #include "Crash/CommonHeader.h"
 #include "Crash/CppException.h"
+#include "Crash/FreezeWatchdog.h"
 #include "Crash/GameState.h"
 #include "Crash/Introspection/Introspection.h"
 #include "Crash/Introspection/RelevantObjectsSimplifier.h"
@@ -1579,6 +1580,7 @@ next_label:;
 			Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::HandlerEntered,
 				a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0,
 				a_exception && a_exception->ExceptionRecord ? reinterpret_cast<std::uintptr_t>(a_exception->ExceptionRecord->ExceptionAddress) : 0);
+			Crash::FreezeWatchdog::StopForCrash();
 			const auto faultTicks = Crash::ModelDemandTracker::now_ticks();
 
 			// Install the SEH-to-C++ exception translator
