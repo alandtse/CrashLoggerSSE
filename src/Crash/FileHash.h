@@ -11,7 +11,7 @@ namespace Crash::FileHash
 	// Hashes the executable and every loaded SKSE plugin on a background thread.
 	void StartBackgroundHashing();
 
-	// Cached MD5 for the loaded module named like a_path's filename, else hashes a_path inline.
-	// Lock-free, so it is safe inside the crash handler.
+	// Cached MD5 for the loaded module named like a_path's filename. A cache hit takes no lock and does no I/O;
+	// a miss falls back to Md5(a_path), which allocates and reads the file.
 	[[nodiscard]] std::string CachedMd5(const std::filesystem::path& a_path);
 }

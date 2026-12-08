@@ -168,11 +168,18 @@ namespace Crash::FileHash
 			try {
 				g_entries = modules_to_hash();
 				g_published.store(true, std::memory_order_release);
+				std::size_t hashed = 0;
 				for (auto& entry : g_entries) {
-					entry.md5 = Md5(entry.path);
+					auto md5 = Md5(entry.path);
+					if (md5.starts_with('<')) {
+						logger::warn("Could not hash {}: {}"sv, entry.name, md5);
+						continue;
+					}
+					entry.md5 = std::move(md5);
 					entry.ready.store(true, std::memory_order_release);
+					++hashed;
 				}
-				logger::info("Hashed {} modules for crash logs"sv, g_entries.size());
+				logger::info("Hashed {} of {} modules for crash logs"sv, hashed, g_entries.size());
 			} catch (const std::exception& e) {
 				logger::warn("Background module hashing failed: {}"sv, e.what());
 			} catch (...) {
