@@ -66,7 +66,7 @@ namespace Crash
 				LookupScope& operator=(const LookupScope&) = delete;
 			};
 
-			// Returns an unlocked lock when lookups get disabled while waiting, or when a crash report
+			// Returns an unlocked lock when lookups are disabled before or while waiting, or when a crash report
 			// waits longer than kCrashLockWait, since the owner may have faulted or hung.
 			[[nodiscard]] std::unique_lock<std::timed_mutex> lock_for_lookup(std::timed_mutex& a_mutex)
 			{
@@ -85,6 +85,9 @@ namespace Crash
 							break;
 						}
 					}
+				}
+				if (lock && g_lookupsDisabled) {
+					lock.unlock();
 				}
 				return lock;
 			}
