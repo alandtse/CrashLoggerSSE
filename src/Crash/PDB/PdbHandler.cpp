@@ -266,41 +266,34 @@ namespace Crash
 
 			ULONGLONG length = 0;
 			if (a_symbol->get_length(&length) == S_OK) {
-				IDiaEnumLineNumbers* lineNums[100];
-				if (a_session->findLinesByRVA(rva, length, lineNums) == S_OK) {
-					auto& lineNumsPtr = lineNums[0];
-					CComPtr<IDiaLineNumber> line;
-					IDiaLineNumber* lineNum;
+				CComPtr<IDiaEnumLineNumbers> lineNums;
+				if (a_session->findLinesByRVA(rva, static_cast<DWORD>(length), &lineNums) == S_OK) {
+					CComPtr<IDiaLineNumber> lineNum;
 					ULONG fetched = 0;
 					bool found_source = false;
 					bool found_line = false;
 
-					for (uint8_t i = 0; i < 5; ++i) {
-						if (lineNumsPtr->Next(i, &lineNum, &fetched) == S_OK && fetched == 1) {
-							found_source = false;
-							found_line = false;
-							DWORD sline;
-							IDiaSourceFile* srcFile;
-							BSTR fileName = nullptr;
-							std::string convertedFileName;
+					if (lineNums->Next(1, &lineNum, &fetched) == S_OK && fetched == 1) {
+						DWORD sline;
+						CComPtr<IDiaSourceFile> srcFile;
+						std::string convertedFileName;
 
-							if (lineNum->get_sourceFile(&srcFile) == S_OK) {
-								BSTR fileName;
-								srcFile->get_fileName(&fileName);
-								convertedFileName = ConvertBSTRToMBS(fileName);
-								found_source = true;
-							}
-
-							if (lineNum->get_lineNumber(&sline) == S_OK)
-								found_line = true;
-
-							if (found_source && found_line)
-								a_result += fmt::format(" {}:{} {}", convertedFileName, +sline ? (uint64_t)sline : 0, demangledName);
-							else if (found_source)
-								a_result += fmt::format(" {} {}", convertedFileName, demangledName);
-							else if (found_line)
-								a_result += fmt::format(" unk_:{} {}", +sline ? (uint64_t)sline : 0, demangledName);
+						if (lineNum->get_sourceFile(&srcFile) == S_OK) {
+							BSTR fileName;
+							srcFile->get_fileName(&fileName);
+							convertedFileName = ConvertBSTRToMBS(fileName);
+							found_source = true;
 						}
+
+						if (lineNum->get_lineNumber(&sline) == S_OK)
+							found_line = true;
+
+						if (found_source && found_line)
+							a_result += fmt::format(" {}:{} {}", convertedFileName, +sline ? (uint64_t)sline : 0, demangledName);
+						else if (found_source)
+							a_result += fmt::format(" {} {}", convertedFileName, demangledName);
+						else if (found_line)
+							a_result += fmt::format(" unk_:{} {}", +sline ? (uint64_t)sline : 0, demangledName);
 					}
 
 					if (!found_source && !found_line) {
