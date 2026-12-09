@@ -92,12 +92,24 @@ namespace Crash::FreezeWatchdog
 				if (const auto id = ::GetCurrentThreadId(); g_mainThread.exchange(id) == 0) {
 					logger::info("Freeze watchdog: first heartbeat on thread {}"sv, id);
 				}
+				g_lastBeat = awake_ms();
 				const auto ui = RE::UI::GetSingleton();
 				g_loadingMenu = ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
-				g_lastBeat = awake_ms();
 				g_outstanding = false;
 			});
 		}
+
+		class LoadingMenuTracker final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+		{
+		public:
+			RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+			{
+				if (a_event && a_event->menuName == RE::LoadingMenu::MENU_NAME) {
+					g_loadingMenu = a_event->opening;
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+		};
 
 		enum class Answer
 		{
@@ -282,6 +294,13 @@ namespace Crash::FreezeWatchdog
 		}
 		g_requireForeground = !always_active();
 		g_lastBeat = awake_ms();
+		static LoadingMenuTracker loadingMenuTracker;
+		if (const auto ui = RE::UI::GetSingleton()) {
+			ui->AddEventSink<RE::MenuOpenCloseEvent>(&loadingMenuTracker);
+			g_loadingMenu = ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
+		} else {
+			logger::warn("Freeze watchdog: no UI to watch for the loading menu"sv);
+		}
 		try {
 			std::thread([]() {
 				try {

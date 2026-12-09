@@ -47,6 +47,67 @@ namespace Crash
 	{
 		std::atomic<bool> symcacheChecked = false;
 		std::atomic<bool> symcacheValid = false;
+
+		namespace
+		{
+			constexpr auto kLockPoll = std::chrono::milliseconds(100);
+			constexpr auto kCrashLockWait = std::chrono::seconds(30);
+
+			thread_local int t_lookupDepth = 0;
+			std::atomic<bool> g_lookupsDisabled{ false };
+			std::atomic<bool> g_crashReporting{ false };
+			std::timed_mutex g_undecorateMutex;
+
+			struct LookupScope
+			{
+				LookupScope() noexcept { ++t_lookupDepth; }
+				~LookupScope() { --t_lookupDepth; }
+				LookupScope(const LookupScope&) = delete;
+				LookupScope& operator=(const LookupScope&) = delete;
+			};
+
+			// Returns an unlocked lock when lookups are disabled before or while waiting, or when a crash report
+			// waits longer than kCrashLockWait, since the owner may have faulted or hung.
+			[[nodiscard]] std::unique_lock<std::timed_mutex> lock_for_lookup(std::timed_mutex& a_mutex)
+			{
+				std::unique_lock lock{ a_mutex, std::defer_lock };
+				std::optional<std::chrono::steady_clock::time_point> deadline;
+				while (!lock.try_lock_for(kLockPoll)) {
+					if (g_lookupsDisabled) {
+						break;
+					}
+					if (g_crashReporting) {
+						const auto now = std::chrono::steady_clock::now();
+						if (!deadline) {
+							deadline = now + kCrashLockWait;
+						} else if (now >= *deadline) {
+							g_lookupsDisabled = true;
+							break;
+						}
+					}
+				}
+				if (lock && g_lookupsDisabled) {
+					lock.unlock();
+				}
+				return lock;
+			}
+		}
+
+		bool BeginCrashReport() noexcept
+		{
+			g_crashReporting = true;
+			if (t_lookupDepth > 0) {
+				g_lookupsDisabled = true;
+				return true;
+			}
+			return false;
+		}
+
+		bool LookupsDisabled() noexcept
+		{
+			return g_lookupsDisabled;
+		}
+
 		//https://stackoverflow.com/questions/6284524/bstr-to-stdstring-stdwstring-and-vice-versa
 		std::string ConvertWCSToMBS(const wchar_t* pstr, long wslen)
 		{
@@ -117,12 +178,15 @@ namespace Crash
 		[[nodiscard]] std::string demangle(const std::wstring& mangled)
 		{
 			// Early return for non-mangled names (Microsoft mangled names start with '?')
-			if (mangled.empty() || mangled[0] != L'?') {
+			if (mangled.empty() || mangled[0] != L'?' || g_lookupsDisabled) {
 				return utf16_to_utf8(mangled);
 			}
 
-			static std::mutex demangle_mutex;
-			std::lock_guard lock{ demangle_mutex };
+			LookupScope scope;
+			const auto lock = lock_for_lookup(g_undecorateMutex);
+			if (!lock) {
+				return utf16_to_utf8(mangled);
+			}
 
 			// Use a larger buffer for complex names
 			std::array<wchar_t, 0x2000> buffer{ L'\0' };
@@ -174,12 +238,15 @@ namespace Crash
 		// Overload for std::string (narrow string) - now handles RTTI and MSVC symbols
 		[[nodiscard]] std::string demangle(const std::string& mangled)
 		{
-			if (mangled.empty())
+			if (mangled.empty() || g_lookupsDisabled)
 				return mangled;
+			LookupScope scope;
 			if (mangled[0] == '.') {
 				// RTTI type descriptor: skip the leading dot
-				static std::mutex m;
-				std::lock_guard lock{ m };
+				const auto lock = lock_for_lookup(g_undecorateMutex);
+				if (!lock) {
+					return mangled;
+				}
 				std::array<char, 0x1000> buf{ '\0' };
 				// Use UNDNAME_NAME_ONLY to get just the type name
 				const auto len = UnDecorateSymbolName(
@@ -204,8 +271,10 @@ namespace Crash
 				}
 			} else if (mangled[0] == '?') {
 				// MSVC symbol name
-				static std::mutex demangle_mutex;
-				std::lock_guard lock{ demangle_mutex };
+				const auto lock = lock_for_lookup(g_undecorateMutex);
+				if (!lock) {
+					return mangled;
+				}
 				std::array<char, 0x2000> buffer{ '\0' };
 				const auto length = UnDecorateSymbolName(
 					mangled.c_str(),
@@ -715,8 +784,15 @@ namespace Crash
 		//https://stackoverflow.com/questions/68412597/determining-source-code-filename-and-line-for-function-using-visual-studio-pdb
 		std::string pdb_details(std::string_view a_name, uintptr_t a_offset)
 		{
-			static std::mutex sync;
-			std::lock_guard l{ sync };
+			if (g_lookupsDisabled) {
+				return {};
+			}
+			LookupScope scope;
+			static std::timed_mutex sync;
+			const auto lock = lock_for_lookup(sync);
+			if (!lock) {
+				return {};
+			}
 			std::string result;
 
 			// Use shared PDB session helper
@@ -779,8 +855,15 @@ namespace Crash
 
 		std::string pdb_function_parameters(std::string_view a_name, uintptr_t a_offset)
 		{
-			static std::mutex sync;
-			std::lock_guard l{ sync };
+			if (g_lookupsDisabled) {
+				return {};
+			}
+			LookupScope scope;
+			static std::timed_mutex sync;
+			const auto lock = lock_for_lookup(sync);
+			if (!lock) {
+				return {};
+			}
 			std::string result;
 
 			// Use shared PDB session helper
