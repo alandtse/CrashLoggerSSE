@@ -1942,6 +1942,10 @@ next_label:;
 			std::memcpy(patch.data() + 6, &hook, sizeof(hook));
 			std::fill(patch.begin() + 14, patch.end(), static_cast<std::uint8_t>(0xCC));
 			REL::safe_write(reinterpret_cast<std::uintptr_t>(target), patch.data(), patch.size());
+			if (std::memcmp(target, patch.data(), patch.size()) != 0) {
+				logger::warn("skipping second-chance exception hook: could not patch NtRaiseException"sv);
+				return;
+			}
 
 			logger::info("installed second-chance exception hook"sv);
 		}
