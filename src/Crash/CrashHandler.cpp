@@ -1892,6 +1892,63 @@ next_label:;
 			}
 			return EXCEPTION_CONTINUE_SEARCH;
 		}
+
+		using RaiseException_t = ::LONG(NTAPI*)(::PEXCEPTION_RECORD, ::PCONTEXT, ::BOOLEAN);
+		RaiseException_t g_raiseException = nullptr;
+
+		::LONG NTAPI SecondChanceExceptions(::PEXCEPTION_RECORD a_record, ::PCONTEXT a_context, ::BOOLEAN a_firstChance)
+		{
+			// Second chance = dispatch found no handler, so the top-level filter never ran: the stack walk stopped at
+			// code without unwind data (hook or JIT stubs) before it reached the thread start.
+			if (!a_firstChance && a_record && a_context && !::IsDebuggerPresent()) {
+				::EXCEPTION_POINTERS pointers{ a_record, a_context };
+				UnhandledExceptions(&pointers);  // logs + TerminateProcess; never returns
+			}
+			return g_raiseException(a_record, a_context, a_firstChance);
+		}
+
+		struct RaiseExceptionTrampoline final : Xbyak::CodeGenerator
+		{
+			RaiseExceptionTrampoline(std::span<const std::uint8_t> a_displaced, std::uintptr_t a_resume)
+			{
+				for (const auto byte : a_displaced) {
+					db(byte);
+				}
+				jmp(ptr[rip]);
+				dq(a_resume);
+			}
+		};
+
+		void InstallSecondChanceHook()
+		{
+			auto* const target = reinterpret_cast<std::uint8_t*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
+
+			// mov r10, rcx; mov eax, <syscall>; test byte ptr [7FFE0308h], 1; jne +3; syscall; ret; int 2Eh; ret
+			static constexpr std::array<std::int16_t, 24> kExpected{ 0x4C, 0x8B, 0xD1, 0xB8, -1, -1, 0x00, 0x00, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3 };
+			if (!target || !std::equal(kExpected.begin(), kExpected.end(), target, [](std::int16_t a_expected, std::uint8_t a_byte) { return a_expected < 0 || a_expected == a_byte; })) {
+				logger::warn("skipping second-chance exception hook: NtRaiseException signature mismatch"sv);
+				return;
+			}
+
+			// The first 16 bytes are the two movs and the test, all position-independent.
+			constexpr std::size_t kDisplaced = 16;
+			RaiseExceptionTrampoline stub({ target, kDisplaced }, reinterpret_cast<std::uintptr_t>(target) + kDisplaced);
+			stub.ready();
+			g_raiseException = reinterpret_cast<RaiseException_t>(SKSE::GetTrampoline().allocate(stub));
+
+			// ntdll is out of rel32 range of the trampoline: jmp [rip+0] with the absolute target.
+			std::array<std::uint8_t, kDisplaced> patch{ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+			const auto hook = reinterpret_cast<std::uintptr_t>(&SecondChanceExceptions);
+			std::memcpy(patch.data() + 6, &hook, sizeof(hook));
+			std::fill(patch.begin() + 14, patch.end(), static_cast<std::uint8_t>(0xCC));
+			REL::safe_write(reinterpret_cast<std::uintptr_t>(target), patch.data(), patch.size());
+			if (std::memcmp(target, patch.data(), patch.size()) != 0) {
+				logger::warn("skipping second-chance exception hook: could not patch NtRaiseException"sv);
+				return;
+			}
+
+			logger::info("installed second-chance exception hook"sv);
+		}
 	}  // namespace
 
 	void Install(std::string a_crashPath)
@@ -1930,6 +1987,8 @@ next_label:;
 			util::report_and_fail("failed to install vectored exception handler"sv);
 		}
 		logger::info("installed crash handlers"sv);
+
+		InstallSecondChanceHook();
 
 		// Start hotkey monitoring thread
 		StartHotkeyMonitoring();
