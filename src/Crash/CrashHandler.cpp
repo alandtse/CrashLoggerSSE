@@ -708,7 +708,7 @@ namespace Crash
 						// Use existing introspection system to analyze the exception object
 						try {
 							const std::size_t addresses[] = { cppExInfo->objectAddress };
-							const auto analysis = Introspection::analyze_data(addresses, a_modules);
+							const auto analysis = Introspection::analyze_data(addresses, a_modules, [](std::size_t) { return "C++ EXCEPTION"s; });
 
 							if (!analysis.empty() && !analysis[0].empty()) {
 								// The introspection system provides full type information with details
@@ -764,7 +764,7 @@ namespace Crash
 					try {
 						const auto param = a_exception.ExceptionInformation[i];
 						const std::size_t params[] = { param };
-						const auto analysis = Introspection::analyze_data(params, a_modules);
+						const auto analysis = Introspection::analyze_data(params, a_modules, [&](std::size_t) { return fmt::format("Parameter[{}]"sv, i); });
 
 						if (!analysis.empty() && !analysis[0].empty()) {
 							a_log.critical("\tParameter[{}]: 0x{:012X} {}"sv, i, param, analysis[0]);

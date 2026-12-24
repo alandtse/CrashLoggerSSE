@@ -688,6 +688,17 @@ namespace Crash
 				}
 			}
 
+			bool initialize_com(std::string_view a_name, uintptr_t a_offset)
+			{
+				const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+				if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+					logger::info("Failed to initialize COM library for dll {}+{:07X}\t{}", a_name, a_offset, print_hr_failure(hr));
+					return false;
+				}
+				com_initialized_here = SUCCEEDED(hr);
+				return true;
+			}
+
 			// Open a PDB session for the given module
 			bool open(std::string_view a_name, uintptr_t a_offset)
 			{
@@ -700,14 +711,8 @@ namespace Crash
 				HRESULT hr = S_OK;
 
 				// The preloaded factory needs no COM, and initializing COM can wait on the loader lock.
-				if (!g_diaFactory) {
-					hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-					if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
-						auto error = print_hr_failure(hr);
-						logger::info("Failed to initialize COM library for dll {}+{:07X}\t{}", a_name, a_offset, error);
-						return false;
-					}
-					com_initialized_here = SUCCEEDED(hr);
+				if (!g_diaFactory && !initialize_com(a_name, a_offset)) {
+					return false;
 				}
 
 				// Load DIA data source
@@ -718,7 +723,7 @@ namespace Crash
 				if (FAILED(hr)) {
 					auto error = print_hr_failure(hr);
 					logger::info("Failed to manually load msdia140.dll for dll {}+{:07X}\t{}", a_name, a_offset, error);
-					if (g_avoidDllLoads) {
+					if (g_avoidDllLoads || (g_diaFactory && !initialize_com(a_name, a_offset))) {
 						return false;
 					}
 

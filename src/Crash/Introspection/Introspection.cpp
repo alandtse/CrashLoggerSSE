@@ -34,6 +34,7 @@ namespace Crash::Introspection::detail
 {
 	// Returns where the object's details are already printed, or an empty string after recording the current position for them.
 	[[nodiscard]] std::string describe_once(const void* a_ptr);
+	void forget_description(const void* a_ptr);
 }
 
 namespace Crash::Introspection::SSE
@@ -48,7 +49,11 @@ namespace Crash::Introspection::SSE
 			fmt::format("{:\t>{}}{}"sv, "", a_tabDepth, a_key),
 			where.empty() ? std::move(a_value) : fmt::format("See {}"sv, where));
 		if (where.empty()) {
+			const auto count = a_results.size();
 			a_filter(a_results, a_ptr, a_tabDepth + 1);
+			if (a_results.size() == count) {
+				detail::forget_description(a_ptr);
+			}
 		}
 	}
 
@@ -2687,32 +2692,48 @@ namespace Crash::Introspection
 			std::string first_seen_label;  // Identifies the slot across passes, which split the stack into different blocks
 			bool is_game_object;           // True for polymorphic game objects, false for void* with module info
 		};
-		static std::unordered_map<const void*, SeenObjectInfo> seen_objects;
-		static std::unordered_map<const void*, std::string> described_objects;
-		static std::mutex seen_objects_mutex;  // Protects both maps from race conditions
-		static std::function<std::string(size_t)> label_generator;
-		static thread_local std::size_t current_analysis_pos = 0;
-		static std::size_t total_backfill_count = 0;
-		static bool backfill_logged_this_crash = false;
 
-		// Generate a label for the current position
-		// Uses label_generator if available, otherwise falls back to address string
-		// Uses thread_local current_analysis_pos so each thread gets its own position; overall thread-safety depends on label_generator
-		[[nodiscard]] inline std::string generate_current_label(const void* a_ptr)
+		struct AnalysisState
 		{
-			return label_generator ? label_generator(current_analysis_pos) : fmt::format("0x{:X}", reinterpret_cast<std::uintptr_t>(a_ptr));
+			std::unordered_map<const void*, SeenObjectInfo> seen_objects;
+			std::unordered_map<const void*, std::string> described_objects;
+			std::function<std::string(size_t)> label_generator;
+			std::size_t current_analysis_pos = 0;
+			std::size_t total_backfill_count = 0;
+			bool backfill_logged_this_crash = false;
+		};
+
+		// One per thread: a freeze dump can still be running when another thread starts a crash report,
+		// and sharing the maps would make each report refer to the other's registers.
+		[[nodiscard]] AnalysisState& analysis_state()
+		{
+			static thread_local AnalysisState* state = nullptr;
+			if (!state) {
+				state = new AnalysisState;
+			}
+			return *state;
+		}
+
+		[[nodiscard]] std::string generate_current_label()
+		{
+			const auto& state = analysis_state();
+			return state.label_generator(state.current_analysis_pos);
 		}
 
 		std::string describe_once(const void* a_ptr)
 		{
-			const auto label = generate_current_label(a_ptr);
-			std::lock_guard<std::mutex> lock(seen_objects_mutex);
-			const auto seen = seen_objects.find(a_ptr);
-			if (seen != seen_objects.end() && seen->second.is_game_object && !seen->second.result.empty()) {
+			auto& state = analysis_state();
+			const auto seen = state.seen_objects.find(a_ptr);
+			if (seen != state.seen_objects.end() && seen->second.is_game_object && !seen->second.result.empty()) {
 				return seen->second.first_seen_label;
 			}
-			const auto [it, inserted] = described_objects.try_emplace(a_ptr, label);
+			const auto [it, inserted] = state.described_objects.try_emplace(a_ptr, generate_current_label());
 			return inserted ? ""s : it->second;
+		}
+
+		void forget_description(const void* a_ptr)
+		{
+			analysis_state().described_objects.erase(a_ptr);
 		}
 
 		// Check if a demangled type name is a game-relevant object
@@ -2773,7 +2794,7 @@ namespace Crash::Introspection
 			{
 				// Check if this address was already introspected as a known object
 				{
-					std::lock_guard<std::mutex> lock(seen_objects_mutex);
+					auto& seen_objects = analysis_state().seen_objects;
 					auto it = seen_objects.find(_ptr);
 					if (it != seen_objects.end() && !it->second.result.empty()) {
 						return it->second.result;  // Return the full object information
@@ -2793,10 +2814,7 @@ namespace Crash::Introspection
 
 					// Store in seen_objects to prevent duplicate introspection
 					// Mark as NOT a game object (just a void* with module info)
-					{
-						std::lock_guard<std::mutex> lock(seen_objects_mutex);
-						seen_objects.try_emplace(_ptr, result, generate_current_label(_ptr), false);
-					}
+					analysis_state().seen_objects.try_emplace(_ptr, result, generate_current_label(), false);
 					return result;
 				} else {
 					return "(void*)"s;
@@ -2835,15 +2853,13 @@ namespace Crash::Introspection
 
 				// Check if this address was already introspected
 				if (_ptr) {
-					// Determine if this is a game object before acquiring the lock
 					const std::string demangled = demangled_name();
 					bool is_game_obj = is_game_relevant_type(demangled);
 
 					// Use check-and-reserve pattern
 					{
-						const auto label = generate_current_label(_ptr);
-						std::lock_guard<std::mutex> lock(seen_objects_mutex);
-						auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ result, label, is_game_obj });
+						const auto label = generate_current_label();
+						auto [it, inserted] = analysis_state().seen_objects.try_emplace(_ptr, SeenObjectInfo{ result, label, is_game_obj });
 
 						if (!inserted) {
 							// If we're at the same position where it was first seen, return the stored result
@@ -2889,9 +2905,8 @@ namespace Crash::Introspection
 			{
 				// Use check-and-reserve pattern to prevent re-entrancy
 				{
-					const auto label = generate_current_label(_ptr);
-					std::lock_guard<std::mutex> lock(seen_objects_mutex);
-					auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ "", label, true });
+					const auto label = generate_current_label();
+					auto [it, inserted] = analysis_state().seen_objects.try_emplace(_ptr, SeenObjectInfo{ "", label, true });
 
 					if (!inserted) {
 						// Object already exists (either being processed or completed)
@@ -2906,7 +2921,7 @@ namespace Crash::Introspection
 						auto poly_name = _poly.get_formatted_name();
 
 						if (it->second.result.empty()) {
-							// Being processed by another thread or recursively - return placeholder
+							// Being processed recursively - return placeholder
 							return fmt::format("({}) See {}", poly_name, it->second.first_seen_label);
 						} else {
 							// Already completed - return cross-reference
@@ -3036,7 +3051,7 @@ namespace Crash::Introspection
 
 				// Update the reserved slot with the complete result
 				{
-					std::lock_guard<std::mutex> lock(seen_objects_mutex);
+					auto& seen_objects = analysis_state().seen_objects;
 					auto it = seen_objects.find(_ptr);
 					if (it != seen_objects.end()) {
 						it->second.result = result;
@@ -3352,11 +3367,7 @@ namespace Crash::Introspection
 
 	void reset_analysis_state() noexcept
 	{
-		std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
-		detail::seen_objects.clear();
-		detail::described_objects.clear();
-		detail::backfill_logged_this_crash = false;
-		detail::total_backfill_count = 0;
+		detail::analysis_state() = {};
 	}
 
 	std::vector<std::string> analyze_data(
@@ -3364,13 +3375,14 @@ namespace Crash::Introspection
 		std::span<const module_pointer> a_modules,
 		std::function<std::string(size_t)> a_label_generator)
 	{
-		detail::label_generator = a_label_generator;
+		auto& state = detail::analysis_state();
+		state.label_generator = std::move(a_label_generator);
 		std::vector<std::string> results;
 		results.resize(a_data.size());
 		// Serial on purpose: a fault on a pool worker escapes the handler and hangs it, and new threads cannot
 		// start while the loader lock is held or the process is exiting.
 		for (std::size_t pos = 0; pos < a_data.size(); ++pos) {
-			detail::current_analysis_pos = pos;
+			state.current_analysis_pos = pos;
 			try {
 				const auto result = detail::analyze_integer(a_data[pos], a_modules);
 				results[pos] = std::visit(
@@ -3378,14 +3390,8 @@ namespace Crash::Introspection
 					result);
 			} catch (...) {
 				results[pos] = "<analysis failed>"s;
-				std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
-				const auto it = detail::seen_objects.find(reinterpret_cast<const void*>(a_data[pos]));
-				if (it != detail::seen_objects.end() && it->second.result.empty()) {
-					detail::seen_objects.erase(it);
-				}
-				std::erase_if(detail::described_objects, [&](const auto& a_entry) {
-					return a_entry.second == detail::generate_current_label(reinterpret_cast<const void*>(a_data[pos]));
-				});
+				std::erase_if(state.seen_objects, [](const auto& a_entry) { return a_entry.second.result.empty(); });
+				std::erase_if(state.described_objects, [label = detail::generate_current_label()](const auto& a_entry) { return a_entry.second == label; });
 			}
 		}
 		return results;
@@ -3396,7 +3402,7 @@ void Crash::Introspection::backfill_void_pointers(std::vector<std::string>& a_re
 {
 	assert(a_results.size() == a_addresses.size());
 
-	const std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
+	auto& state = detail::analysis_state();
 	for (std::size_t i = 0; i < a_results.size(); ++i) {
 		auto& result = a_results[i];
 		std::size_t addr = a_addresses[i];
@@ -3404,19 +3410,19 @@ void Crash::Introspection::backfill_void_pointers(std::vector<std::string>& a_re
 		// Only process entries that are still void* pointers (not already replaced)
 		if (result.starts_with("(void*")) {
 			// Check if this address points to a known object
-			auto it = detail::seen_objects.find(reinterpret_cast<const void*>(addr));
-			if (it != detail::seen_objects.end()) {
+			auto it = state.seen_objects.find(reinterpret_cast<const void*>(addr));
+			if (it != state.seen_objects.end()) {
 				// Replace with full object information
 				result = it->second.result;
-				++detail::total_backfill_count;
+				++state.total_backfill_count;
 			}
 		}
 	}
 
 	// Log the backfill statistics (only once per crash)
-	if (!detail::backfill_logged_this_crash && detail::total_backfill_count > 0) {
-		logger::info("Backfilled {} void* pointers with known object information across all analysis", detail::total_backfill_count);
-		detail::backfill_logged_this_crash = true;
+	if (!state.backfill_logged_this_crash && state.total_backfill_count > 0) {
+		logger::info("Backfilled {} void* pointers with known object information across all analysis", state.total_backfill_count);
+		state.backfill_logged_this_crash = true;
 	}
 }
 
@@ -3424,9 +3430,9 @@ bool Crash::Introspection::was_introspected(const void* a_ptr) noexcept
 {
 	// Return true ONLY if the object is a game object (polymorphic type)
 	// Exclude void* pointers with module info (those are not game objects)
-	std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
-	auto it = detail::seen_objects.find(a_ptr);
-	return it != detail::seen_objects.end() && it->second.is_game_object;
+	const auto& seen_objects = detail::analysis_state().seen_objects;
+	auto it = seen_objects.find(a_ptr);
+	return it != seen_objects.end() && it->second.is_game_object;
 }
 
 #if defined(__clang__) && defined(_MSC_VER) && defined(_MSVC_STL_VERSION)
