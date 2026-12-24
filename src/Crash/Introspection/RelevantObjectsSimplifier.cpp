@@ -129,6 +129,7 @@ namespace Crash::Introspection
 		std::string spell_type = extract_field(full_analysis, "SpellType");
 		std::string casting_type = extract_field(full_analysis, "CastingType");
 		std::string delivery = extract_field(full_analysis, "Delivery");
+		std::string owner_name = extract_field(full_analysis, "Full Name");
 
 		// Determine the best name to use
 		std::string best_name;
@@ -269,6 +270,10 @@ namespace Crash::Introspection
 
 		if (!file.empty()) {
 			result += " (" + file + ")";
+		}
+
+		if (!owner_name.empty()) {
+			result += " of \"" + owner_name + "\"";
 		}
 
 		return result;

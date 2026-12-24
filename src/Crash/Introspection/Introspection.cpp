@@ -30,9 +30,27 @@
 #include "RE/T/TESObjectCELL.h"
 #include "RE/T/TESWorldSpace.h"
 
+namespace Crash::Introspection::detail
+{
+	// Returns where the object's details are already printed, or an empty string after recording the current position for them.
+	[[nodiscard]] std::string describe_once(const void* a_ptr);
+}
+
 namespace Crash::Introspection::SSE
 {
 	using filter_results = std::vector<std::pair<std::string, std::string>>;
+
+	template <class Filter>
+	void add_nested(filter_results& a_results, std::string_view a_key, std::string a_value, const void* a_ptr, int a_tabDepth, Filter a_filter)
+	{
+		const auto where = detail::describe_once(a_ptr);
+		a_results.emplace_back(
+			fmt::format("{:\t>{}}{}"sv, "", a_tabDepth, a_key),
+			where.empty() ? std::move(a_value) : fmt::format("See {}"sv, where));
+		if (where.empty()) {
+			a_filter(a_results, a_ptr, a_tabDepth + 1);
+		}
+	}
 
 	[[nodiscard]] std::string quoted(std::string_view a_str)
 	{
@@ -657,21 +675,9 @@ namespace Crash::Introspection::SSE
 								tab_depth),
 							quoted(filename));
 					if (auto owner = userdata->GetOwner()) {
-						a_results.emplace_back(
-							fmt::format(
-								"{:\t>{}}Checking Owner"sv,
-								"",
-								tab_depth),
-							"-----"sv);
-						TESForm<RE::TESForm>::filter(a_results, owner, tab_depth + 1);
+						add_nested(a_results, "Checking Owner"sv, "-----", owner, tab_depth, TESForm<RE::TESForm>::filter);
 					}
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking User Data"sv,
-							"",
-							tab_depth),
-						"-----"sv);
-					TESObjectREFR::filter(a_results, userdata, tab_depth + 1);
+					add_nested(a_results, "Checking User Data"sv, "-----", userdata, tab_depth, TESObjectREFR::filter);
 				}
 			} catch (...) {}
 			try {
@@ -686,13 +692,7 @@ namespace Crash::Introspection::SSE
 								"",
 								tab_depth),
 							quoted(filename));
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking TESObjectREFR"sv,
-							"",
-							tab_depth),
-						"-----"sv);
-					TESObjectREFR::filter(a_results, objectRefr, tab_depth + 1);
+					add_nested(a_results, "Checking TESObjectREFR"sv, "-----", objectRefr, tab_depth, TESObjectREFR::filter);
 				}
 			} catch (...) {}
 			// Texture introspection for BSGeometry objects
@@ -791,14 +791,7 @@ namespace Crash::Introspection::SSE
 				const auto parent = object->parent;
 				const auto parentIndex = object->parentIndex;
 				if (parent) {
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking Parent"sv,
-							"",
-							tab_depth),
-						fmt::format(
-							"{}"sv, parentIndex));
-					filter(a_results, parent, tab_depth + 1);
+					add_nested(a_results, "Checking Parent"sv, fmt::format("{}"sv, parentIndex), parent, tab_depth, filter);
 				}
 			} catch (...) {}
 		}
@@ -1291,13 +1284,7 @@ namespace Crash::Introspection::SSE
 										tab_depth),
 									quoted(entity->name.data()));
 							if (entity->GetUserData()) {
-								a_results.emplace_back(
-									fmt::format(
-										"{:\t>{}}Checking User Data"sv,
-										"",
-										tab_depth),
-									"-----"sv);
-								TESObjectREFR::filter(a_results, entity->GetUserData(), tab_depth + 1);
+								add_nested(a_results, "Checking User Data"sv, "-----", entity->GetUserData(), tab_depth, TESObjectREFR::filter);
 							}
 						}
 					}
@@ -1383,21 +1370,9 @@ namespace Crash::Introspection::SSE
 								"",
 								tab_depth),
 							quoted(filename));
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking User Data"sv,
-							"",
-							tab_depth),
-						"-----"sv);
-					TESObjectREFR::filter(a_results, userdata, tab_depth + 1);
+					add_nested(a_results, "Checking User Data"sv, "-----", userdata, tab_depth, TESObjectREFR::filter);
 					if (auto owner = userdata->GetOwner()) {
-						a_results.emplace_back(
-							fmt::format(
-								"{:\t>{}}Checking Owner"sv,
-								"",
-								tab_depth),
-							"-----"sv);
-						TESForm<RE::TESForm>::filter(a_results, owner, tab_depth + 1);
+						add_nested(a_results, "Checking Owner"sv, "-----", owner, tab_depth, TESForm<RE::TESForm>::filter);
 					}
 				}
 			} catch (...) {}
@@ -2713,7 +2688,8 @@ namespace Crash::Introspection
 			bool is_game_object;           // True for polymorphic game objects, false for void* with module info
 		};
 		static std::unordered_map<const void*, SeenObjectInfo> seen_objects;
-		static std::mutex seen_objects_mutex;  // Protects seen_objects from race conditions
+		static std::unordered_map<const void*, std::string> described_objects;
+		static std::mutex seen_objects_mutex;  // Protects both maps from race conditions
 		static std::function<std::string(size_t)> label_generator;
 		static thread_local std::size_t current_analysis_pos = 0;
 		static std::size_t total_backfill_count = 0;
@@ -2725,6 +2701,18 @@ namespace Crash::Introspection
 		[[nodiscard]] inline std::string generate_current_label(const void* a_ptr)
 		{
 			return label_generator ? label_generator(current_analysis_pos) : fmt::format("0x{:X}", reinterpret_cast<std::uintptr_t>(a_ptr));
+		}
+
+		std::string describe_once(const void* a_ptr)
+		{
+			const auto label = generate_current_label(a_ptr);
+			std::lock_guard<std::mutex> lock(seen_objects_mutex);
+			const auto seen = seen_objects.find(a_ptr);
+			if (seen != seen_objects.end() && seen->second.is_game_object && !seen->second.result.empty()) {
+				return seen->second.first_seen_label;
+			}
+			const auto [it, inserted] = described_objects.try_emplace(a_ptr, label);
+			return inserted ? ""s : it->second;
 		}
 
 		// Check if a demangled type name is a game-relevant object
@@ -2740,6 +2728,10 @@ namespace Crash::Introspection
 			}
 			if (demangled.starts_with("_")) {
 				// Internal implementation classes
+				return false;
+			}
+			if (demangled.starts_with("NiT") && demangled.find('<') != std::string_view::npos) {
+				// Containers such as NiTObjectArray<...>, which carry no details of their own
 				return false;
 			}
 			// Game-relevant types typically start with known prefixes
@@ -3362,6 +3354,7 @@ namespace Crash::Introspection
 	{
 		std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
 		detail::seen_objects.clear();
+		detail::described_objects.clear();
 		detail::backfill_logged_this_crash = false;
 		detail::total_backfill_count = 0;
 	}
@@ -3390,6 +3383,9 @@ namespace Crash::Introspection
 				if (it != detail::seen_objects.end() && it->second.result.empty()) {
 					detail::seen_objects.erase(it);
 				}
+				std::erase_if(detail::described_objects, [&](const auto& a_entry) {
+					return a_entry.second == detail::generate_current_label(reinterpret_cast<const void*>(a_data[pos]));
+				});
 			}
 		}
 		return results;
@@ -3400,6 +3396,7 @@ void Crash::Introspection::backfill_void_pointers(std::vector<std::string>& a_re
 {
 	assert(a_results.size() == a_addresses.size());
 
+	const std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
 	for (std::size_t i = 0; i < a_results.size(); ++i) {
 		auto& result = a_results[i];
 		std::size_t addr = a_addresses[i];

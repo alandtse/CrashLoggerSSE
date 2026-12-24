@@ -25,6 +25,7 @@
 #include <iomanip>
 #include <magic_enum/magic_enum.hpp>
 #include <openvr.h>
+#include <ranges>
 #include <shellapi.h>
 #include <sstream>
 #include <thread>
@@ -136,16 +137,12 @@ namespace Crash
 			a_except.ExceptionInformation[0] == 8;  // execute
 
 		if (isInvalidCall && a_context) {
-			const auto recovered = recover_invalid_call_stack(*a_context);
-			if (!recovered.empty()) {
-				_capturedFrames.clear();
-				_capturedFrames.reserve(recovered.size());
-				for (const auto addr : recovered) {
-					_capturedFrames.emplace_back(addr);
-				}
-				_frames = std::span(_capturedFrames);
-				return;
+			// Left empty when nothing is recovered: a capture here would hold only handler frames.
+			for (const auto addr : recover_invalid_call_stack(*a_context)) {
+				_capturedFrames.emplace_back(addr);
 			}
+			_frames = std::span(_capturedFrames);
+			return;
 		}
 
 		auto [capturedFrames, success] = safe_capture_stacktrace();
@@ -391,7 +388,7 @@ namespace Crash
 				}
 
 				// Skip cross-references ("See RSP+XX") - we only want the first full occurrence
-				if (full_analysis.find(" See ") != std::string::npos) {
+				if (std::string_view(full_analysis).substr(0, full_analysis.find('\n')).find(" See ") != std::string_view::npos) {
 					return;
 				}
 
@@ -502,8 +499,8 @@ namespace Crash
 				a_log.critical("\tThe object the pointer came from was probably freed or overwritten."sv);
 			}
 			if (recover_invalid_call_stack(a_context).empty()) {
-				a_log.critical("\tNo return address was found at [RSP], so the call stack below may show only"sv);
-				a_log.critical("\tCrashLogger and Windows exception-dispatch frames."sv);
+				a_log.critical("\tNo return address was found at [RSP], so the call stack below comes only from a"sv);
+				a_log.critical("\tstack scan and may include leftovers of earlier calls."sv);
 				return true;
 			}
 			a_log.critical("\tThe faulting frame has no unwind data, so the primary call stack below has"sv);
@@ -1304,10 +1301,6 @@ namespace Crash
 			}
 
 			const auto frames = a_callstack->get_frame_info_strings(a_modules, 50);
-			if (frames.empty()) {
-				a_log.critical("\tNo frames available"sv);
-				return;
-			}
 
 			std::vector<std::string> indicators;
 			auto add_indicator = [&](std::string_view label) {
@@ -1352,13 +1345,24 @@ next_label:;
 			a_log.critical("\tLikely Role: {}"sv, joined);
 		}
 
-		void print_main_thread(spdlog::logger& a_log, const Callstack& a_callstack, std::span<const module_pointer> a_modules)
+		std::vector<const void*> get_crash_frames(const Callstack& a_callstack, const ::CONTEXT& a_context, std::span<const module_pointer> a_modules)
+		{
+			auto frames = a_callstack.get_frame_addresses();
+			if (frames.empty()) {
+				if (const auto stack = get_stack_info(a_context)) {
+					frames = scan_stack_for_frames(*stack, a_modules);
+				}
+			}
+			return frames;
+		}
+
+		void print_main_thread(spdlog::logger& a_log, std::span<const void* const> a_crashFrames, std::span<const module_pointer> a_modules)
 		{
 			if (mainThreadId == 0 || mainThreadId == ::GetCurrentThreadId()) {
 				return;
 			}
 			const auto exe = reinterpret_cast<std::uintptr_t>(::GetModuleHandleW(nullptr));
-			for (const auto address : a_callstack.get_frame_addresses()) {
+			for (const auto address : a_crashFrames) {
 				const auto mod = Introspection::get_module_for_pointer(address, a_modules);
 				if (mod && (mod->address() == exe || contains_case_insensitive(mod->path(), "SKSE/Plugins"sv))) {
 					return;
@@ -1621,7 +1625,7 @@ next_label:;
 				std::optional<Callstack> callstack;
 				try {
 					callstack.emplace(*a_exception->ExceptionRecord, a_exception->ContextRecord);
-					for (const auto address : callstack->get_frame_addresses(MAX_FALLBACK_FRAMES)) {
+					for (const auto address : get_crash_frames(*callstack, *a_exception->ContextRecord, cmodules) | std::views::take(MAX_FALLBACK_FRAMES)) {
 						const auto mod = Introspection::get_module_for_pointer(address, cmodules);
 						HandlerGuard::AddFallbackFrame(mod ? mod->name() : "<no module>"sv,
 							reinterpret_cast<std::uintptr_t>(address) - (mod ? mod->address() : 0));
@@ -1793,7 +1797,7 @@ next_label:;
 				},
 					"hybrid_callstack");
 				if (callstack) {
-					print([&]() { print_main_thread(*log, *callstack, cmodules); }, "print_main_thread", false);
+					print([&]() { print_main_thread(*log, get_crash_frames(*callstack, *a_exception->ContextRecord, cmodules), cmodules); }, "print_main_thread", false);
 				}
 
 				print([&]() { print_game_state(*log); }, "print_game_state");

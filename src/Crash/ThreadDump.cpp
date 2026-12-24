@@ -140,6 +140,8 @@ namespace Crash
 		try {
 			const auto& ctx = data.snapshot->ctx;
 
+			// Each thread has its own registers, so a "See RAX" must not point at another thread's.
+			Introspection::reset_analysis_state();
 			// Print registers WITH introspection (shared DRY code)
 			print_registers_safe(a_log, ctx, a_modules);
 			a_log.critical(""sv);
