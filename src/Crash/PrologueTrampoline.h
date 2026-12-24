@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <xbyak/xbyak.h>
 
 namespace Crash
 {
