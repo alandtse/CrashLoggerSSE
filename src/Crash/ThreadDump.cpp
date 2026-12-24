@@ -21,6 +21,7 @@
 namespace Crash
 {
 	extern std::filesystem::path crashPath;
+	extern DWORD mainThreadId;
 	// Static variables for hotkey monitoring
 	static std::atomic<bool> g_stopHotkeyThread{ false };
 	static std::jthread g_hotkeyThread;
@@ -128,7 +129,7 @@ namespace Crash
 	void DumpSingleThread(spdlog::logger& a_log, const ThreadData& data,
 		std::span<const module_pointer> a_modules)
 	{
-		a_log.critical("===== THREAD {} (ID: {}) ====="sv, data.index, data.id);
+		a_log.critical("===== THREAD {} (ID: {}){} ====="sv, data.index, data.id, data.id == mainThreadId ? " [MAIN THREAD]"sv : ""sv);
 
 		if (!data.snapshot) {
 			a_log.critical("	No thread snapshot"sv);
@@ -230,9 +231,12 @@ namespace Crash
 				}
 			}
 
-			// Sort threads: by priority descending (2 > 1 > 0), then by index
+			// Sort threads: main thread first, then by priority descending (2 > 1 > 0), then by index
 			std::sort(threadDataList.begin(), threadDataList.end(),
 				[](const ThreadData& a, const ThreadData& b) {
+					if ((a.id == mainThreadId) != (b.id == mainThreadId)) {
+						return a.id == mainThreadId;
+					}
 					if (a.priority != b.priority) {
 						return a.priority > b.priority;
 					}

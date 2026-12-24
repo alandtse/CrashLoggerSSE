@@ -45,6 +45,7 @@ using namespace vr;
 namespace Crash
 {
 	std::filesystem::path crashPath;
+	DWORD mainThreadId{ 0 };
 
 	class SEHException : public std::exception
 	{
@@ -471,8 +472,6 @@ namespace Crash
 				return std::nullopt;
 			}
 		}
-
-		DWORD mainThreadId{ 0 };
 
 		// Handle an EXECUTE access violation: a call/jmp through a null (or garbage)
 		// function pointer. There is nothing to disassemble at the fault IP, and the reliable stack
