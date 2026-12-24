@@ -56,9 +56,9 @@ namespace Crash::GameState
 			const auto cellName = cell->GetName();
 			const auto worldspace = player->GetWorldspace();
 			const auto worldspaceName = worldspace ? worldspace->GetName() : nullptr;
-			return fmt::format("Player: {} cell \"{}\" [{:08X}]{}{}, position ({:.1f}, {:.1f}, {:.1f}), 3D {}"sv,
+			return fmt::format("Player: {} cell {}[{:08X}]{}{}, position ({:.1f}, {:.1f}, {:.1f}), 3D {}"sv,
 				cell->IsInteriorCell() ? "interior"sv : "exterior"sv,
-				cellName ? cellName : ""sv,
+				cellName && cellName[0] ? fmt::format("\"{}\" "sv, cellName) : ""s,
 				cell->GetFormID(),
 				worldspaceName ? " in "sv : ""sv,
 				worldspaceName ? worldspaceName : ""sv,

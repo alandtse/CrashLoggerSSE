@@ -127,6 +127,37 @@ namespace Crash
 		print_registers(a_log, a_context, a_modules, analysis);
 	}
 
+	namespace
+	{
+		void print_stack_rows(
+			spdlog::logger& a_log,
+			std::span<const std::size_t> a_stack,
+			const std::vector<std::vector<std::string>>& a_blocks)
+		{
+			const auto format = "\t[RSP+{:<"s +
+			                    fmt::to_string(fmt::format("{:X}"sv, (a_stack.size() - 1) * sizeof(std::size_t)).length()) +
+			                    "X}] 0x{:<16X} {}"s;
+			constexpr std::size_t MIN_ZERO_RUN = 3;
+
+			std::size_t row = 0;
+			std::size_t nextRow = 0;
+			for (const auto& block : a_blocks) {
+				for (const auto& data : block) {
+					if (row == nextRow) {
+						const auto rest = a_stack.subspan(row);
+						const auto zeros = static_cast<std::size_t>(
+							std::ranges::find_if(rest, [](auto a_value) { return a_value != 0; }) - rest.begin());
+						const bool collapse = zeros >= MIN_ZERO_RUN;
+						nextRow += collapse ? zeros : 1;
+						a_log.critical(fmt::runtime(format), row * sizeof(std::size_t), a_stack[row],
+							collapse ? fmt::format("(size_t) [0] x{}, through RSP+{:X}"sv, zeros, (nextRow - 1) * sizeof(std::size_t)) : data);
+					}
+					++row;
+				}
+			}
+		}
+	}
+
 	// Print stack with pre-analyzed results
 	void print_stack(
 		spdlog::logger& a_log,
@@ -143,23 +174,7 @@ namespace Crash
 		const auto& stack = *stack_opt;
 
 		a_log.critical("STACK:"sv);
-
-		const auto format = [&]() {
-			return "\t[RSP+{:<"s +
-			       fmt::to_string(fmt::format("{:X}"sv, (stack.size() - 1) * sizeof(std::size_t)).length()) +
-			       "X}] 0x{:<16X} {}"s;
-		}();
-
-		// Print the pre-analyzed backfilled results
-		std::size_t global_idx = 0;
-		for (std::size_t block_idx = 0; block_idx < pre_analyzed_blocks.size(); ++block_idx) {
-			const auto& analysis = pre_analyzed_blocks[block_idx];
-			for (std::size_t i = 0; i < analysis.size(); ++i) {
-				const auto& data = analysis[i];
-				a_log.critical(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data);
-				++global_idx;
-			}
-		}
+		print_stack_rows(a_log, stack, pre_analyzed_blocks);
 	}
 
 	// Print stack with on-the-fly analysis
@@ -203,25 +218,7 @@ namespace Crash
 
 		try {
 			const auto stack = get_stack_info_safe(a_context, max_stack_bytes);
-
-			const auto format = [&]() {
-				return "\t[RSP+{:<"s +
-				       fmt::to_string(fmt::format("{:X}"sv, (stack.size() - 1) * sizeof(std::size_t)).length()) +
-				       "X}] 0x{:<16X} {}"s;
-			}();
-
-			const auto all_analysis_results = analyze_stack_blocks(stack, a_modules);
-
-			// Print the analyzed results
-			std::size_t global_idx = 0;
-			for (std::size_t block_idx = 0; block_idx < all_analysis_results.size(); ++block_idx) {
-				const auto& analysis = all_analysis_results[block_idx];
-				for (std::size_t i = 0; i < analysis.size(); ++i) {
-					const auto& data = analysis[i];
-					a_log.critical(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data);
-					++global_idx;
-				}
-			}
+			print_stack_rows(a_log, stack, analyze_stack_blocks(stack, a_modules));
 		} catch (const std::exception& e) {
 			a_log.critical("\tFailed to analyze stack: {}"sv, e.what());
 		} catch (...) {
@@ -237,7 +234,7 @@ namespace Crash
 		const Modules::Module* a_module)
 	{
 		if (!a_module || !a_module->in_range(a_address)) {
-			return ""s;
+			return Modules::is_executable(a_address) ? "<no module: likely a hook trampoline>"s : "<no module>"s;
 		}
 
 		try {
@@ -305,7 +302,7 @@ namespace Crash
 		for (const auto addr : a_frames) {
 			try {
 				const auto mod = Introspection::get_module_for_pointer(addr, a_modules);
-				const auto frame_info = mod ? format_stack_frame(addr, mod) : ""s;
+				const auto frame_info = format_stack_frame(addr, mod);
 				frame_data.push_back({ addr, mod, frame_info });
 			} catch (...) {
 				frame_data.push_back({ addr, nullptr, "[frame lookup error]"s });
@@ -500,7 +497,7 @@ namespace Crash
 		for (const auto addr : frames) {
 			try {
 				const auto mod = Introspection::get_module_for_pointer(addr, a_modules);
-				const auto frame_info = mod ? format_stack_frame(addr, mod) : ""s;
+				const auto frame_info = format_stack_frame(addr, mod);
 				frame_data.push_back({ addr, mod, frame_info });
 			} catch (...) {
 				frame_data.push_back({ addr, nullptr, "[frame lookup error]"s });
@@ -538,7 +535,7 @@ namespace Crash
 		for (const auto& frame : frames) {
 			try {
 				const auto mod = Introspection::get_module_for_pointer(frame.address, a_modules);
-				auto frame_info = mod ? format_stack_frame(frame.address, mod) : ""s;
+				auto frame_info = format_stack_frame(frame.address, mod);
 				frame_data.push_back({ frame.address, mod, std::move(frame_info) });
 				source_tags.push_back(frame.source == HybridFrameSource::Probable ? 'P' : 'S');
 			} catch (...) {

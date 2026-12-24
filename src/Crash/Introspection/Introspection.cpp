@@ -2709,8 +2709,7 @@ namespace Crash::Introspection
 		struct SeenObjectInfo
 		{
 			std::string result;
-			std::size_t first_seen_pos;
-			std::string first_seen_label;  // Store the label string to avoid recalculation issues across blocks. Must be initialized at the same time as first_seen_pos to ensure consistency.
+			std::string first_seen_label;  // Identifies the slot across passes, which split the stack into different blocks
 			bool is_game_object;           // True for polymorphic game objects, false for void* with module info
 		};
 		static std::unordered_map<const void*, SeenObjectInfo> seen_objects;
@@ -2804,7 +2803,7 @@ namespace Crash::Introspection
 					// Mark as NOT a game object (just a void* with module info)
 					{
 						std::lock_guard<std::mutex> lock(seen_objects_mutex);
-						seen_objects.try_emplace(_ptr, result, current_analysis_pos, generate_current_label(_ptr), false);
+						seen_objects.try_emplace(_ptr, result, generate_current_label(_ptr), false);
 					}
 					return result;
 				} else {
@@ -2850,12 +2849,13 @@ namespace Crash::Introspection
 
 					// Use check-and-reserve pattern
 					{
+						const auto label = generate_current_label(_ptr);
 						std::lock_guard<std::mutex> lock(seen_objects_mutex);
-						auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ result, current_analysis_pos, generate_current_label(_ptr), is_game_obj });
+						auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ result, label, is_game_obj });
 
 						if (!inserted) {
 							// If we're at the same position where it was first seen, return the stored result
-							if (current_analysis_pos == it->second.first_seen_pos) {
+							if (label == it->second.first_seen_label) {
 								return it->second.result;
 							}
 
@@ -2895,22 +2895,18 @@ namespace Crash::Introspection
 
 			[[nodiscard]] std::string name() const
 			{
-				std::size_t reserved_pos = 0;
-				bool was_inserted = false;
-
 				// Use check-and-reserve pattern to prevent re-entrancy
 				{
+					const auto label = generate_current_label(_ptr);
 					std::lock_guard<std::mutex> lock(seen_objects_mutex);
-					auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ "", current_analysis_pos, generate_current_label(_ptr), true });
-					was_inserted = inserted;
-					reserved_pos = current_analysis_pos;
+					auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ "", label, true });
 
 					if (!inserted) {
 						// Object already exists (either being processed or completed)
 
 						// If we're at the same position where it was first seen, return the stored result
 						// (This happens on the second analysis pass for printing)
-						if (current_analysis_pos == it->second.first_seen_pos && !it->second.result.empty()) {
+						if (label == it->second.first_seen_label && !it->second.result.empty()) {
 							return it->second.result;
 						}
 
@@ -2995,13 +2991,14 @@ namespace Crash::Introspection
 				// FormType and Flags are kept as expanded fields but deduplicated (keep first only).
 				// Multiple filter matches in the base-class hierarchy (e.g. NavMesh + TESForm)
 				// can emit the same fields more than once.
+				const auto typeName = SSE::quoted(_poly.demangled_name());
 				std::vector<bool> remove(xInfo.size(), false);
 				bool seenFormType = false, seenFlags = false;
 				for (std::size_t i = 0; i < xInfo.size(); ++i) {
 					const auto& key = xInfo[i].first;
 					const auto& val = xInfo[i].second;
-					// Always strip root-level FormID and File (shown in header)
-					if (key == "FormID" || key == "File")
+					// Always strip root-level fields shown in the header
+					if (key == "FormID" || key == "File" || (key == "RTTIName" && val == typeName))
 						remove[i] = true;
 					// Deduplicate FormType and Flags — keep only the first occurrence
 					else if (key == "FormType") {

@@ -252,8 +252,7 @@ namespace Crash
 				return utf16_to_utf8(mangled);
 			}
 
-			// For crash analysis, show both demangled and original
-			return utf16_to_utf8(demangled) + " [" + utf16_to_utf8(mangled) + "]";
+			return utf16_to_utf8(demangled);
 		}
 
 		// Overload for std::string (narrow string) - now handles RTTI and MSVC symbols
@@ -326,7 +325,7 @@ namespace Crash
 					demangled.starts_with("??")) {
 					return mangled;
 				}
-				return demangled + " [" + mangled + "]";
+				return demangled;
 			} else {
 				return mangled;
 			}
@@ -346,7 +345,8 @@ namespace Crash
 			a_symbol->get_name(&name);
 
 			// Demangle the symbol name
-			std::string demangledName = demangle(bstr_to_wstring(name));
+			const auto rawName = bstr_to_wstring(name);
+			const auto demangledName = demangle(rawName);
 
 			DWORD rva;
 			if (a_rva == 0)
@@ -388,8 +388,7 @@ namespace Crash
 
 					if (!found_source && !found_line) {
 						auto sRva = fmt::format("{:X}", rva);
-						bool is_annotated = demangledName.find('[') != std::string::npos;
-						if (!is_annotated) {
+						if (demangledName == utf16_to_utf8(rawName)) {
 							if (demangledName.ends_with(sRva))
 								sRva = "";
 							else

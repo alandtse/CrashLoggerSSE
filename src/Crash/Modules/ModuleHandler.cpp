@@ -169,14 +169,14 @@ namespace Crash::Modules
 					});
 
 				auto result = super::get_frame_info(a_frame);
-				const auto assemblyStr = assembly(a_frame.address());
+				const bool hasAssembly = result.find('\t') != std::string::npos;
 				if (it != _offset2ID.rend()) {
 					result += fmt::format(
 						" -> {}+0x{:X}"sv,
 						it->id,
 						offset - it->offset);
 				}
-				return fmt::format("{}\t{}", result, assemblyStr);
+				return hasAssembly ? result : fmt::format("{}\t{}", result, assembly(a_frame.address()));
 			}
 
 		private:

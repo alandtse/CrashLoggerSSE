@@ -566,18 +566,14 @@ namespace Crash
 
 				const auto baseName = ZydisRegisterGetString(operand.mem.base);
 				const auto indexName = ZydisRegisterGetString(operand.mem.index);
-				a_log.critical("\tMemory Operand: [base={}, index={}, scale={}, disp={:+#x}]"sv,
-					baseName ? baseName : "<none>"sv,
-					indexName ? indexName : "<none>"sv,
-					scale,
-					displacement);
-
 				if (baseValue) {
-					const bool suspicious = (*baseValue == 0) || (*baseValue == std::numeric_limits<std::size_t>::max()) || (*baseValue < 0x10000);
+					const bool suspicious = (*baseValue == std::numeric_limits<std::size_t>::max()) || (*baseValue < 0x10000);
 					a_log.critical("\tBase Register: {} = 0x{:016X}{}"sv,
 						baseName ? baseName : "<none>"sv,
 						*baseValue,
-						suspicious ? " (likely invalid)"sv : ""sv);
+						*baseValue == 0 ? " (null pointer)"sv :
+						suspicious      ? " (likely invalid)"sv :
+										  ""sv);
 				}
 				if (indexValue) {
 					a_log.critical("\tIndex Register: {} = 0x{:016X}"sv,
@@ -585,11 +581,12 @@ namespace Crash
 						*indexValue);
 				}
 
-				if (effectiveAddress) {
-					a_log.critical("\tComputed Address: 0x{:016X}"sv, *effectiveAddress);
-					if (a_exception.ExceptionInformation[1] != 0 && *effectiveAddress != a_exception.ExceptionInformation[1]) {
-						a_log.critical("\tFault Address:   0x{:016X} (mismatch)"sv, a_exception.ExceptionInformation[1]);
-					}
+				// Windows reports an access outside the canonical address range as all ones.
+				const auto faultAddress = a_exception.ExceptionInformation[1];
+				if (effectiveAddress && *effectiveAddress != faultAddress) {
+					a_log.critical("\tComputed Address: 0x{:016X} ({})"sv, *effectiveAddress,
+						faultAddress == std::numeric_limits<std::size_t>::max() ? "impossible address: the pointer was overwritten or never set"sv :
+																				  "differs from the reported address"sv);
 				}
 				break;
 			}
@@ -614,7 +611,7 @@ namespace Crash
 					const auto assembly = mod->assembly((const void*)eaddr);
 					if (!pdbDetails.empty())
 						return fmt::format(
-							" {}+{:07X}\t{} | {})"sv,
+							" {}+{:07X}\t{} | {}"sv,
 							mod->name(),
 							eaddr - mod->address(),
 							assembly,
@@ -665,13 +662,6 @@ namespace Crash
 				(a_exception.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ? " (Non-continuable)" :
 				(a_exception.ExceptionFlags == 0)                       ? " (Continuable)" :
 																		  "");
-
-			// Log number of parameters
-			a_log.critical("Number of Parameters: {}"sv, a_exception.NumberParameters);
-
-			// Add thread context info
-			const auto tid = GetCurrentThreadId();
-			a_log.critical("Exception Thread ID: {}"sv, tid);
 
 			// Log additional exception information for specific exception types
 			if (a_exception.ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
@@ -1125,8 +1115,11 @@ namespace Crash
 			const auto mem = iware::system::memory();
 			a_log.critical("\tPHYSICAL MEMORY: {:.02f} GB/{:.02f} GB"sv,
 				gibibyte(mem.physical_total - mem.physical_available), gibibyte(mem.physical_total));
-			a_log.critical("\tVIRTUAL MEMORY: {:.02f} GB/{:.02f} GB"sv,
-				gibibyte(mem.virtual_total - mem.virtual_available), gibibyte(mem.virtual_total));
+			MEMORYSTATUSEX commit{ .dwLength = sizeof(commit) };
+			if (::GlobalMemoryStatusEx(&commit)) {
+				a_log.critical("\tCOMMITTED MEMORY: {:.02f} GB/{:.02f} GB (RAM + page file)"sv,
+					gibibyte(commit.ullTotalPageFile - commit.ullAvailPageFile), gibibyte(commit.ullTotalPageFile));
+			}
 
 			// Process memory usage
 			try {
@@ -1438,13 +1431,13 @@ next_label:;
 					};
 
 					// Helper lambda for safe float property retrieval
-					const auto get_float_prop = [&](ETrackedDeviceProperty prop, const std::string& name) {
+					const auto get_float_prop = [&](ETrackedDeviceProperty prop, const std::string& name, float scale = 1.0f) {
 						try {
 							ETrackedPropertyError error = TrackedProp_Success;
 							float value = HMD->GetFloatTrackedDeviceProperty(hmdIndex, prop, &error);
 
 							if (error == TrackedProp_Success) {
-								a_log.critical("\t{}: {:.2f}"sv, name, value);
+								a_log.critical("\t{}: {:.2f}"sv, name, value * scale);
 							} else {
 								const auto error_name = magic_enum::enum_name(error);
 								if (!error_name.empty()) {
@@ -1489,7 +1482,7 @@ next_label:;
 
 					// Performance-critical display properties
 					get_float_prop(Prop_DisplayFrequency_Float, "Display Frequency (Hz)");
-					get_float_prop(Prop_UserIpdMeters_Float, "IPD (meters)");
+					get_float_prop(Prop_UserIpdMeters_Float, "IPD (mm)", 1000.0f);
 
 					// Get render target resolution (critical for performance analysis)
 					try {
@@ -1661,7 +1654,7 @@ next_label:;
 
 						auto elapsed = std::chrono::steady_clock::now() - start;
 						if (elapsed > std::chrono::seconds(5)) {
-							log->critical("\t{}: completed in {:.1f}s (slow)"sv, a_name,
+							logger::warn("Crash report section {} took {:.1f} s"sv, a_name,
 								std::chrono::duration<double>(elapsed).count());
 						}
 					} catch (const std::exception& e) {
@@ -1782,6 +1775,9 @@ next_label:;
 					print([&]() { print_main_thread(*log, *callstack, cmodules); }, "print_main_thread", false);
 				}
 
+				print([&]() { print_game_state(*log); }, "print_game_state");
+				print([&]() { print_missing_masters(*log); }, "print_missing_masters", false);
+
 				// Analyze registers and stack first, then backfill, then print
 				HandlerGuard::SetSection("analyze_registers_and_stack");
 				try {
@@ -1835,9 +1831,7 @@ next_label:;
 				}
 				print([&]() { print_modules(*log, cmodules); }, "print_modules");
 				print([&]() { print_xse_plugins(*log, cmodules); }, "print_xse_plugins");
-				print([&]() { print_game_state(*log); }, "print_game_state");
 				print([&]() { print_plugins(*log); }, "print_plugins");
-				print([&]() { print_missing_masters(*log); }, "print_missing_masters", false);
 
 				if (!faultInSymbolLookup && Crash::PDB::LookupsDisabled()) {
 					log->critical("Some symbol names are omitted: a symbol lookup lock stayed busy."sv);
