@@ -509,6 +509,20 @@ namespace Crash
 			return true;
 		}
 
+		// Windows reports both a non-canonical address and a rejected operand as an access to all ones.
+		std::string_view explain_unreported_address(std::uint64_t a_address, ZydisInstructionCategory a_category)
+		{
+			constexpr int NON_ADDRESS_BITS = 16;
+			const bool canonical = static_cast<std::uint64_t>(static_cast<std::int64_t>(a_address << NON_ADDRESS_BITS) >> NON_ADDRESS_BITS) == a_address;
+			if (!canonical) {
+				return "impossible address: the pointer was overwritten or never set"sv;
+			}
+			if (a_category == ZYDIS_CATEGORY_CALL || a_category == ZYDIS_CATEGORY_UNCOND_BR) {
+				return "readable, but the function pointer stored there is an impossible address"sv;
+			}
+			return "possible address: the data there may be misaligned for this instruction"sv;
+		}
+
 		void print_access_violation_analysis(
 			spdlog::logger& a_log,
 			const ::EXCEPTION_RECORD& a_exception,
@@ -583,11 +597,10 @@ namespace Crash
 						*indexValue);
 				}
 
-				// Windows reports an access outside the canonical address range as all ones.
 				const auto faultAddress = a_exception.ExceptionInformation[1];
 				if (effectiveAddress && *effectiveAddress != faultAddress) {
 					a_log.critical("\tComputed Address: 0x{:016X} ({})"sv, *effectiveAddress,
-						faultAddress == std::numeric_limits<std::size_t>::max() ? "impossible address: the pointer was overwritten or never set"sv :
+						faultAddress == std::numeric_limits<std::size_t>::max() ? explain_unreported_address(*effectiveAddress, instruction.info.meta.category) :
 																				  "differs from the reported address"sv);
 				}
 				break;
