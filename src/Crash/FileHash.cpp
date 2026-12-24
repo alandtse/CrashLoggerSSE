@@ -156,6 +156,11 @@ namespace Crash::FileHash
 		return result;
 	}
 
+	void Preload()
+	{
+		(void)md5_provider();
+	}
+
 	void StartBackgroundHashing()
 	{
 		static std::atomic<bool> started{ false };

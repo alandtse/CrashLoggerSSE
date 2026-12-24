@@ -485,7 +485,8 @@ namespace Crash
 		// reader knows the OS-dispatch / CrashLogger handler frames were deliberately omitted.
 		bool print_invalid_call_analysis(
 			spdlog::logger& a_log,
-			const ::EXCEPTION_RECORD& a_exception)
+			const ::EXCEPTION_RECORD& a_exception,
+			const ::CONTEXT& a_context)
 		{
 			const auto ipValue = reinterpret_cast<std::uintptr_t>(a_exception.ExceptionAddress);
 			const bool isExecute = a_exception.ExceptionInformation[0] == 8;
@@ -499,6 +500,11 @@ namespace Crash
 			} else {
 				a_log.critical("\tRIP = 0x{:X} -- call through a bad function pointer (executed an address that is not code)."sv, ipValue);
 				a_log.critical("\tThe object the pointer came from was probably freed or overwritten."sv);
+			}
+			if (recover_invalid_call_stack(a_context).empty()) {
+				a_log.critical("\tNo return address was found at [RSP], so the call stack below may show only"sv);
+				a_log.critical("\tCrashLogger and Windows exception-dispatch frames."sv);
+				return true;
 			}
 			a_log.critical("\tThe faulting frame has no unwind data, so the primary call stack below has"sv);
 			a_log.critical("\tbeen reseeded from the return address at [RSP]; the OS exception-dispatch"sv);
@@ -516,7 +522,7 @@ namespace Crash
 			// EXECUTE access violations (a call/jmp through a bad function pointer)
 			// have nothing to disassemble at the fault IP, so they are annotated separately (the
 			// corrected call stack itself is reseeded inside Callstack).
-			if (print_invalid_call_analysis(a_log, a_exception)) {
+			if (print_invalid_call_analysis(a_log, a_exception, a_context)) {
 				return;
 			}
 
@@ -1533,6 +1539,21 @@ next_label:;
 			return 0;
 		}
 
+		// Ends a report whose handler threw. The note repeats the captured stack, which may not be printed yet.
+		void report_internal_error(std::shared_ptr<spdlog::logger>& a_log, std::filesystem::path& a_logPath, std::string_view a_error) noexcept
+		{
+			try {
+				if (!a_log) {
+					std::tie(a_log, a_logPath) = get_timestamped_log("crash-"sv, "crash log"s);
+					HandlerGuard::SetLogPath(a_logPath.c_str());
+				}
+				a_log->flush();
+				HandlerGuard::AppendNote(fmt::format("===== CRASH LOGGER INTERNAL ERROR =====\n{}", a_error).c_str());
+			} catch (...) {
+				::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
+			}
+		}
+
 		std::int32_t __stdcall UnhandledExceptions(::EXCEPTION_POINTERS* a_exception) noexcept
 		{
 			// Stack overflow path: when the original crash is a stack overflow, the
@@ -1571,19 +1592,20 @@ next_label:;
 				if (handlerStartEvent) {
 					::SetEvent(handlerStartEvent);  // start the watchdog before any analysis can hang
 				}
-				// A fault inside the handler on the thread already running it would deadlock on
-				// the mutex below and freeze the game, so end the process (the log is flushed per section).
+				// The first thread in owns the report until it ends the process, uploads included. A fault
+				// inside the handler on that thread ends the process (the log is flushed per section).
 				static std::atomic<DWORD> owner{ 0 };
-				if (owner.load() == ::GetCurrentThreadId()) {
+				DWORD current = 0;
+				if (!owner.compare_exchange_strong(current, ::GetCurrentThreadId())) {
+					if (current != ::GetCurrentThreadId()) {
+						::Sleep(INFINITE);
+					}
 					char msg[160]{};
 					std::snprintf(msg, sizeof(msg), "===== CRASH LOGGER INTERNAL ERROR =====\nThe crash handler itself crashed: exception 0x%08lX at 0x%p.",
 						a_exception->ExceptionRecord->ExceptionCode, a_exception->ExceptionRecord->ExceptionAddress);
 					HandlerGuard::AppendNote(msg);
 					::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
 				}
-				static std::mutex sync;
-				const std::lock_guard l{ sync };
-				owner.store(::GetCurrentThreadId());
 				HandlerGuard::ContainCrtFailures();
 
 				// Create the log file before anything else so a failure later still leaves a file.
@@ -1841,62 +1863,11 @@ next_label:;
 				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::HandlerDone);
 
 			} catch (const SEHException& se) {
-				// Log the SEH exception to the existing log (or create new if needed)
-				// Wrap in try-catch to prevent std::terminate from noexcept function
-				try {
-					if (!log) {
-						auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
-						log = logPtr;
-						crashLogPath = logPath;
-					}
-					log->critical("");
-					log->critical("===== CRASH LOGGER INTERNAL ERROR =====");
-					log->critical("SEH Exception occurred during crash log generation: {} (Code: 0x{:X})", se.what(), se.code());
-					log->critical("The crash log above may be incomplete.");
-					log->flush();
-				} catch (...) {
-					// Last resort: can't create logger or log failed, just terminate
-					TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
-					return EXCEPTION_CONTINUE_SEARCH;
-				}
+				report_internal_error(log, crashLogPath, fmt::format("SEH exception during crash log generation: {} (Code: 0x{:X})", se.what(), se.code()));
 			} catch (const std::exception& e) {
-				// Log the C++ exception to the existing log (or create new if needed)
-				// Wrap in try-catch to prevent std::terminate from noexcept function
-				try {
-					if (!log) {
-						auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
-						log = logPtr;
-						crashLogPath = logPath;
-					}
-					log->critical("");
-					log->critical("===== CRASH LOGGER INTERNAL ERROR =====");
-					log->critical("C++ exception occurred during crash log generation: {}", e.what());
-					log->critical("The crash log above may be incomplete.");
-					log->flush();
-				} catch (...) {
-					// Last resort: can't create logger or log failed, just terminate
-					TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
-					return EXCEPTION_CONTINUE_SEARCH;
-				}
+				report_internal_error(log, crashLogPath, fmt::format("C++ exception during crash log generation: {}", e.what()));
 			} catch (...) {
-				// Catch any other unknown exception to the existing log (or create new if needed)
-				// Wrap in try-catch to prevent std::terminate from noexcept function
-				try {
-					if (!log) {
-						auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
-						log = logPtr;
-						crashLogPath = logPath;
-					}
-					log->critical("");
-					log->critical("===== CRASH LOGGER INTERNAL ERROR =====");
-					log->critical("Unknown exception occurred during crash log generation");
-					log->critical("The crash log above may be incomplete.");
-					log->flush();
-				} catch (...) {
-					// Last resort: can't create logger or log failed, just terminate
-					TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
-					return EXCEPTION_CONTINUE_SEARCH;
-				}
+				report_internal_error(log, crashLogPath, "Unknown exception during crash log generation");
 			}
 
 			handlerDone.store(true);
@@ -2074,6 +2045,7 @@ next_label:;
 		InstallSecondChanceHook();
 		HandlerGuard::ReportCrtFailures(&ReportCrtFailure);
 		Crash::PDB::Preload();
+		Crash::FileHash::Preload();
 
 		// Start hotkey monitoring thread
 		StartHotkeyMonitoring();

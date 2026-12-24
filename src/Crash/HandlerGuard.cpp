@@ -40,6 +40,8 @@ namespace Crash::HandlerGuard
 
 		void report_abort(int)
 		{
+			// The CRT resets the handler before each call; without it a second abort() ends the process mid-report.
+			std::signal(SIGABRT, report_abort);
 			g_reportCrtFailure(STATUS_FATAL_APP_EXIT, _ReturnAddress());
 		}
 

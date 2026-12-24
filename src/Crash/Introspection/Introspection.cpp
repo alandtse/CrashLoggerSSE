@@ -3385,6 +3385,11 @@ namespace Crash::Introspection
 					result);
 			} catch (...) {
 				results[pos] = "<analysis failed>"s;
+				std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
+				const auto it = detail::seen_objects.find(reinterpret_cast<const void*>(a_data[pos]));
+				if (it != detail::seen_objects.end() && it->second.result.empty()) {
+					detail::seen_objects.erase(it);
+				}
 			}
 		}
 		return results;

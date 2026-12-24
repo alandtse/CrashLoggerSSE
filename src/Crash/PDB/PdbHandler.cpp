@@ -718,6 +718,9 @@ namespace Crash
 				if (FAILED(hr)) {
 					auto error = print_hr_failure(hr);
 					logger::info("Failed to manually load msdia140.dll for dll {}+{:07X}\t{}", a_name, a_offset, error);
+					if (g_avoidDllLoads) {
+						return false;
+					}
 
 					// Try registered copy
 					if (FAILED(hr = CoCreateInstance(CLSID_DiaSource, NULL, CLSCTX_INPROC_SERVER, __uuidof(IDiaDataSource), (void**)&pSource))) {
