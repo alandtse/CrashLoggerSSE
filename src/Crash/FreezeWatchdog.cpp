@@ -13,12 +13,14 @@ namespace Crash::FreezeWatchdog
 		// A healthy game already burns CPU on render and worker threads, so "busy" is measured against what
 		// this session normally uses rather than against zero.
 		constexpr std::uint64_t BUSY_MARGIN_MS_PER_S = 500;
+		constexpr std::uint64_t MAIN_RUNNING_MS_PER_S = 250;
 		constexpr int MAX_DUMPS_PER_SESSION = 3;
 
 		std::atomic<std::uint64_t> g_lastBeat{ 0 };
 		std::atomic<bool> g_outstanding{ false };
 		std::atomic<bool> g_crashing{ false };
 		std::atomic<DWORD> g_mainThread{ 0 };
+		std::atomic<bool> g_firstBeat{ false };
 		std::atomic<bool> g_saveLoading{ false };
 		std::atomic<bool> g_loadingMenu{ false };
 		std::atomic<bool> g_started{ false };
@@ -89,7 +91,9 @@ namespace Crash::FreezeWatchdog
 		{
 			g_outstanding = true;
 			SKSE::GetTaskInterface()->AddTask([]() {
-				if (const auto id = ::GetCurrentThreadId(); g_mainThread.exchange(id) == 0) {
+				const auto id = ::GetCurrentThreadId();
+				g_mainThread = id;
+				if (!g_firstBeat.exchange(true)) {
 					logger::info("Freeze watchdog: first heartbeat on thread {}"sv, id);
 				}
 				g_lastBeat = awake_ms();
@@ -235,7 +239,7 @@ namespace Crash::FreezeWatchdog
 
 				const auto procMsPerS = (process_cpu_ms() - proc0) * 1000 / sample;
 				const bool busy = procMsPerS > baseline * 2 + BUSY_MARGIN_MS_PER_S;
-				const bool loading = g_saveLoading || g_loadingMenu;
+				const bool loading = g_saveLoading || g_loadingMenu || !g_firstBeat;
 				const auto threshold = (busy || loading) ? busyMs : idleMs;
 				const bool foreground = game_is_foreground();
 				if (!logged) {
@@ -248,7 +252,13 @@ namespace Crash::FreezeWatchdog
 				}
 
 				const auto mainNow = thread_cpu_ms(g_mainThread);
-				const auto mainCpu = main0 && mainNow >= main0 ? std::format("{} ms", mainNow - main0) : std::string("unavailable");
+				std::string mainCpu = "unavailable";
+				if (main0 && mainNow >= main0) {
+					const auto used = mainNow - main0;
+					mainCpu = std::format("{} ms over {} s ({})", used, sample / 1000,
+						used * 1000 / sample >= MAIN_RUNNING_MS_PER_S ? "running code: a long load, a compile or an endless loop" :
+																		"waiting: likely on a lock, another thread or the GPU");
+				}
 				const char* how = "automatic";
 				if (promptS != 0) {
 					logger::warn("Main thread unresponsive for {} s; asking whether to write a freeze dump"sv, stall / 1000);
@@ -266,15 +276,16 @@ namespace Crash::FreezeWatchdog
 				const auto context = std::format(
 					"FREEZE DUMP ({}): the main thread (id {}) has not run a queued task for {} s\n"
 					"Game window in foreground: {}\n"
-					"Loading: save load {}, loading menu {}\n"
+					"Loading: save load {}, loading menu {}{}\n"
 					"Process CPU while stalled: {} ms/s against a healthy baseline of {} ms/s ({})\n"
-					"Main thread CPU while stalled: {} over {} s\n"
+					"Main thread CPU while stalled: {}\n"
 					"Threshold applied: {} s ({})",
 					how, g_mainThread.load(), stall / 1000,
 					foreground ? "yes" : "no (always-active/VR)",
 					g_saveLoading.load() ? "in progress" : "no", g_loadingMenu.load() ? "open" : "closed",
-					procMsPerS, baseline, busy ? "busy: compiling, loading or spinning" : "idle: likely a deadlock",
-					mainCpu, sample / 1000,
+					g_firstBeat.load() ? "" : ", game still starting",
+					procMsPerS, baseline, busy ? "above normal" : "normal or below",
+					mainCpu,
 					threshold / 1000, (busy || loading) ? "busy/loading" : "idle");
 
 				dumped = true;
@@ -293,6 +304,7 @@ namespace Crash::FreezeWatchdog
 			return;
 		}
 		g_requireForeground = !always_active();
+		g_mainThread = ::GetCurrentThreadId();  // SKSE messages arrive on the main thread
 		g_lastBeat = awake_ms();
 		static LoadingMenuTracker loadingMenuTracker;
 		if (const auto ui = RE::UI::GetSingleton()) {

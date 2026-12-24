@@ -676,7 +676,7 @@ namespace Crash::Introspection::SSE
 			} catch (...) {}
 			try {
 				const auto objectRefr = RE::TESObjectREFR::FindReferenceFor3D((RE::NiAVObject*)a_ptr);
-				if (objectRefr) {
+				if (objectRefr && objectRefr != object->GetUserData()) {
 					const auto objectref = objectRefr->GetObjectReference();
 					const auto filename = objectref && objectref->As<RE::TESModel>() ? objectref->As<RE::TESModel>()->GetModel() : ""sv;
 					if (!filename.empty())
@@ -691,7 +691,7 @@ namespace Crash::Introspection::SSE
 							"{:\t>{}}Checking TESObjectREFR"sv,
 							"",
 							tab_depth),
-						"{}"sv);
+						"-----"sv);
 					TESObjectREFR::filter(a_results, objectRefr, tab_depth + 1);
 				}
 			} catch (...) {}
@@ -2791,22 +2791,14 @@ namespace Crash::Introspection
 
 				if (_module) {
 					const auto address = reinterpret_cast<std::uintptr_t>(_ptr);
-					const auto pdbDetails = Crash::PDB::pdb_details(_module->path(), address - _module->address());
-					const auto assembly = _module->assembly((const void*)address);
-					std::string result;
+					const bool isCode = Modules::is_executable(_ptr);
+					const auto pdbDetails = Crash::PDB::pdb_details(_module->path(), address - _module->address(), !isCode);
+					auto result = fmt::format("(void* -> {}+{:07X}"sv, _module->name(), address - _module->address());
+					if (isCode)
+						result += fmt::format("\t{}"sv, _module->assembly(_ptr));
 					if (!pdbDetails.empty())
-						result = fmt::format(
-							"(void* -> {}+{:07X}\t{} | {})"sv,
-							_module->name(),
-							address - _module->address(),
-							assembly,
-							pdbDetails);
-					else
-						result = fmt::format(
-							"(void* -> {}+{:07X}\t{})"sv,
-							_module->name(),
-							address - _module->address(),
-							assembly);
+						result += fmt::format(" | {}"sv, pdbDetails);
+					result += ')';
 
 					// Store in seen_objects to prevent duplicate introspection
 					// Mark as NOT a game object (just a void* with module info)
@@ -3385,18 +3377,19 @@ namespace Crash::Introspection
 		detail::label_generator = a_label_generator;
 		std::vector<std::string> results;
 		results.resize(a_data.size());
-		std::for_each(
-			std::execution::par_unseq,
-			a_data.begin(),
-			a_data.end(),
-			[&](auto& a_val) {
-				const auto pos = std::addressof(a_val) - a_data.data();
-				detail::current_analysis_pos = static_cast<std::size_t>(pos);
-				const auto result = detail::analyze_integer(a_val, a_modules);
+		// Serial on purpose: a fault on a pool worker escapes the handler and hangs it, and new threads cannot
+		// start while the loader lock is held or the process is exiting.
+		for (std::size_t pos = 0; pos < a_data.size(); ++pos) {
+			detail::current_analysis_pos = pos;
+			try {
+				const auto result = detail::analyze_integer(a_data[pos], a_modules);
 				results[pos] = std::visit(
 					[](const auto& a_analysis) { return a_analysis.name(); },
 					result);
-			});
+			} catch (...) {
+				results[pos] = "<analysis failed>"s;
+			}
+		}
 		return results;
 	}
 }

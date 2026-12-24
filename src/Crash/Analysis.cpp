@@ -318,9 +318,38 @@ namespace Crash
 
 	namespace
 	{
+		void unwind_frames(::CONTEXT a_context, void** a_out, std::size_t a_max, std::size_t& a_count)
+		{
+			while (a_count < a_max && a_context.Rip != 0) {
+				a_out[a_count++] = reinterpret_cast<void*>(a_context.Rip);
+
+				DWORD64 imageBase = 0;
+				auto* const fn = ::RtlLookupFunctionEntry(a_context.Rip, &imageBase, nullptr);
+				if (fn == nullptr) {
+					break;  // leaf function / no unwind data -> stop the reliable walk
+				}
+
+				PVOID handlerData = nullptr;
+				DWORD64 establisherFrame = 0;
+				::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, a_context.Rip, fn, &a_context,
+					&handlerData, &establisherFrame, nullptr);
+			}
+		}
+
+		bool safe_unwind(const ::CONTEXT& a_context, void** a_out, std::size_t a_max, std::size_t& a_count) noexcept
+		{
+			a_count = 0;
+			__try {
+				unwind_frames(a_context, a_out, a_max, a_count);
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
 		// Reseed a reliable virtual unwind from the return address a faulting CALL pushed at [RSP].
-		// Used to recover the true caller chain of a null/near-null indirect call, where the normal
-		// unwinder dead-ends because the fault frame's RIP (=0) has no unwind metadata.
+		// Used to recover the true caller chain of a call to an invalid address, where the normal
+		// unwinder dead-ends because the fault frame's RIP has no unwind metadata.
 		//
 		// Kept free of any object that requires unwinding (no std:: containers, no destructors) so
 		// the function is legal to wrap in __try/__except (MSVC C2712). Results are written into the
@@ -332,7 +361,7 @@ namespace Crash
 				// The faulting CALL pushed its return address at [RSP]; that is the real caller.
 				const auto retSlot = reinterpret_cast<void* const*>(a_context.Rsp);
 				void* const caller = *retSlot;  // may fault if RSP is invalid -> caught below
-				if (caller == nullptr || a_max == 0) {
+				if (a_max == 0 || !Modules::is_executable(caller)) {
 					return true;
 				}
 
@@ -341,25 +370,7 @@ namespace Crash
 				ctx.Rip = reinterpret_cast<DWORD64>(caller);
 				ctx.Rsp = a_context.Rsp + sizeof(void*);
 
-				a_out[a_count++] = caller;
-
-				while (a_count < a_max && ctx.Rip != 0) {
-					DWORD64 imageBase = 0;
-					auto* const fn = ::RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
-					if (fn == nullptr) {
-						break;  // leaf function / no unwind data -> stop the reliable walk
-					}
-
-					PVOID handlerData = nullptr;
-					DWORD64 establisherFrame = 0;
-					::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx,
-						&handlerData, &establisherFrame, nullptr);
-
-					if (ctx.Rip == 0) {
-						break;
-					}
-					a_out[a_count++] = reinterpret_cast<void*>(ctx.Rip);
-				}
+				unwind_frames(ctx, a_out, a_max, a_count);
 				return true;
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
 				return false;  // stack walk faulted; caller keeps whatever was collected
@@ -367,7 +378,15 @@ namespace Crash
 		}
 	}
 
-	std::vector<const void*> recover_null_call_stack(const ::CONTEXT& a_context, std::size_t a_max_frames)
+	std::vector<const void*> unwind_from_context(const ::CONTEXT& a_context, std::size_t a_max_frames)
+	{
+		std::vector<void*> buffer(a_max_frames, nullptr);
+		std::size_t count = 0;
+		(void)safe_unwind(a_context, buffer.data(), a_max_frames, count);
+		return { buffer.begin(), buffer.begin() + count };
+	}
+
+	std::vector<const void*> recover_invalid_call_stack(const ::CONTEXT& a_context, std::size_t a_max_frames)
 	{
 		std::vector<const void*> result;
 		if (a_max_frames == 0) {
@@ -401,14 +420,7 @@ namespace Crash
 				continue;
 			}
 
-			MEMORY_BASIC_INFORMATION mbi{};
-			if (!VirtualQuery(addr, &mbi, sizeof(mbi))) {
-				continue;
-			}
-			const auto protect = mbi.Protect & 0xFF;
-			const bool executable = protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
-			                        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
-			if (!executable) {
+			if (!Modules::is_executable(addr)) {
 				continue;
 			}
 			if (!seen.insert(addr).second) {

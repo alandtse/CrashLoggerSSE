@@ -22,7 +22,7 @@ namespace Crash
 		void reset_analysis_state() noexcept;
 
 		// Analyze data and return introspection results
-		// Thread-safe: uses parallel execution with internal mutex protection
+		// A value whose analysis faults becomes "<analysis failed>"; the rest are still analyzed
 		// The seen_objects map persists across multiple analyze_data() calls until reset_analysis_state()
 		[[nodiscard]] std::vector<std::string> analyze_data(
 			std::span<const std::size_t> a_data,

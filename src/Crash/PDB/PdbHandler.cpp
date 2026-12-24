@@ -56,7 +56,9 @@ namespace Crash
 			thread_local int t_lookupDepth = 0;
 			std::atomic<bool> g_lookupsDisabled{ false };
 			std::atomic<bool> g_crashReporting{ false };
+			std::atomic<bool> g_avoidDllLoads{ false };
 			std::timed_mutex g_undecorateMutex;
+			IClassFactory* g_diaFactory{ nullptr };
 
 			struct LookupScope
 			{
@@ -106,6 +108,25 @@ namespace Crash
 		bool LookupsDisabled() noexcept
 		{
 			return g_lookupsDisabled;
+		}
+
+		void AvoidDllLoads() noexcept
+		{
+			g_avoidDllLoads = true;
+			if (!g_diaFactory) {
+				g_lookupsDisabled = true;
+			}
+		}
+
+		void Preload()
+		{
+			const auto path = std::filesystem::absolute(std::filesystem::path{ sPluginPath } / "msdia140.dll");
+			const auto module = ::LoadLibraryW(path.c_str());
+			const auto getClassObject = module ? reinterpret_cast<LPFNGETCLASSOBJECT>(::GetProcAddress(module, "DllGetClassObject")) : nullptr;
+			if (!getClassObject || FAILED(getClassObject(CLSID_DiaSource, IID_IClassFactory, reinterpret_cast<void**>(&g_diaFactory)))) {
+				g_diaFactory = nullptr;
+				logger::warn("Could not preload {}; symbol lookups will load it on demand"sv, path.string());
+			}
 		}
 
 		//https://stackoverflow.com/questions/6284524/bstr-to-stdstring-stdwstring-and-vice-versa
@@ -614,8 +635,8 @@ namespace Crash
 		// is frequently NOT the one in that searchPath (e.g. it prefers a SkyrimVR.pdb sitting next
 		// to the exe over the Data/SKSE/Plugins copy). Logging only the searchPath is misleading;
 		// NotifyOpenPDB reports the real file. Restrict* methods return S_OK to keep the default
-		// (NULL-callback) access behavior. Stack-allocated for a synchronous loadDataForExe call,
-		// so AddRef/Release are no-ops.
+		// (NULL-callback) access behavior, except that a symbol server needs symsrv.dll. Stack-allocated
+		// for a synchronous loadDataForExe call, so AddRef/Release are no-ops.
 		class DiaLoadLogger : public IDiaLoadCallback2
 		{
 		public:
@@ -646,7 +667,7 @@ namespace Crash
 				return S_OK;
 			}
 			HRESULT STDMETHODCALLTYPE RestrictRegistryAccess() override { return S_OK; }
-			HRESULT STDMETHODCALLTYPE RestrictSymbolServerAccess() override { return S_OK; }
+			HRESULT STDMETHODCALLTYPE RestrictSymbolServerAccess() override { return g_avoidDllLoads ? E_FAIL : S_OK; }
 			HRESULT STDMETHODCALLTYPE RestrictOriginalPathAccess() override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE RestrictReferencePathAccess() override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE RestrictDBGAccess() override { return S_OK; }
@@ -679,18 +700,22 @@ namespace Crash
 
 				HRESULT hr = S_OK;
 
-				// Initialize COM
-				hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-				if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
-					auto error = print_hr_failure(hr);
-					logger::info("Failed to initialize COM library for dll {}+{:07X}\t{}", a_name, a_offset, error);
-					return false;
+				// The preloaded factory needs no COM, and initializing COM can wait on the loader lock.
+				if (!g_diaFactory) {
+					hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+					if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+						auto error = print_hr_failure(hr);
+						logger::info("Failed to initialize COM library for dll {}+{:07X}\t{}", a_name, a_offset, error);
+						return false;
+					}
+					com_initialized_here = SUCCEEDED(hr);
 				}
-				com_initialized_here = SUCCEEDED(hr);
 
 				// Load DIA data source
 				auto* msdia_dll = L"Data/SKSE/Plugins/msdia140.dll";
-				hr = NoRegCoCreate(msdia_dll, CLSID_DiaSource, __uuidof(IDiaDataSource), (void**)&pSource);
+				hr = g_diaFactory ?
+				         g_diaFactory->CreateInstance(nullptr, __uuidof(IDiaDataSource), (void**)&pSource) :
+				         NoRegCoCreate(msdia_dll, CLSID_DiaSource, __uuidof(IDiaDataSource), (void**)&pSource);
 				if (FAILED(hr)) {
 					auto error = print_hr_failure(hr);
 					logger::info("Failed to manually load msdia140.dll for dll {}+{:07X}\t{}", a_name, a_offset, error);
@@ -727,7 +752,7 @@ namespace Crash
 
 				// Build search paths
 				std::vector<std::string> searchPaths = { Crash::PDB::sPluginPath.data() };
-				if (symcacheValid.load(std::memory_order_acquire)) {
+				if (symcacheValid.load(std::memory_order_acquire) && !g_avoidDllLoads) {  // DIA loads symsrv.dll for "cache*"
 					searchPaths.push_back(fmt::format(fmt::runtime("cache*{}"s), symcache.c_str()));
 				}
 
@@ -782,7 +807,7 @@ namespace Crash
 		};
 
 		//https://stackoverflow.com/questions/68412597/determining-source-code-filename-and-line-for-function-using-visual-studio-pdb
-		std::string pdb_details(std::string_view a_name, uintptr_t a_offset)
+		std::string pdb_details(std::string_view a_name, uintptr_t a_offset, bool a_isData)
 		{
 			if (g_lookupsDisabled) {
 				return {};
@@ -821,6 +846,17 @@ namespace Crash
 
 			CComPtr<IDiaSymbol> publicSymbol;
 			if (session.pSession->findSymbolByRVA(rva, SymTagEnum::SymTagPublicSymbol, &publicSymbol) == S_OK) {
+				if (a_isData) {
+					BOOL isCode = FALSE;
+					DWORD start = 0;
+					ULONGLONG length = 0;
+					publicSymbol->get_code(&isCode);
+					publicSymbol->get_relativeVirtualAddress(&start);
+					publicSymbol->get_length(&length);
+					if (isCode || rva >= start + length) {
+						return result;
+					}
+				}
 				auto publicResult = processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, result);
 
 				// Log the public result (already demangled in processSymbol)

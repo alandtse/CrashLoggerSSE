@@ -116,6 +116,15 @@ namespace Crash
 		return data;
 	}
 
+	void print_thread_stack(spdlog::logger& a_log, const ThreadData& a_data, std::span<const module_pointer> a_modules)
+	{
+		constexpr size_t MAX_FRAMES = 64;
+		const auto& snapshot = *a_data.snapshot;
+		auto frames = scan_stack_for_frames({ snapshot.stack, snapshot.stackCount }, a_modules, MAX_FRAMES);
+		frames.insert(frames.begin(), reinterpret_cast<const void*>(snapshot.ctx.Rip));
+		print_callstack(a_log, frames, a_modules);
+	}
+
 	void DumpSingleThread(spdlog::logger& a_log, const ThreadData& data,
 		std::span<const module_pointer> a_modules)
 	{
@@ -136,21 +145,7 @@ namespace Crash
 
 			a_log.critical("	CALLSTACK:"sv);
 			try {
-				// RIP first, then return addresses found in the captured stack
-				std::vector<const void*> frames;
-				constexpr size_t MAX_FRAMES = 64;
-				frames.reserve(MAX_FRAMES + 1);
-				frames.push_back(reinterpret_cast<const void*>(ctx.Rip));
-
-				for (std::size_t i = 0; i < data.snapshot->stackCount && frames.size() < MAX_FRAMES + 1; ++i) {
-					const auto addr = data.snapshot->stack[i];
-					const auto mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(addr), a_modules);
-					if (mod && mod->in_range(reinterpret_cast<void*>(addr))) {
-						frames.push_back(reinterpret_cast<const void*>(addr));
-					}
-				}
-
-				print_callstack(a_log, frames, a_modules);
+				print_thread_stack(a_log, data, a_modules);
 			} catch (const std::exception& e) {
 				a_log.critical("		Callstack error: {}"sv, e.what());
 			} catch (...) {

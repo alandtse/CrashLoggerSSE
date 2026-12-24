@@ -7,6 +7,7 @@
 #include "Crash/FileHash.h"
 #include "Crash/FreezeWatchdog.h"
 #include "Crash/GameState.h"
+#include "Crash/HandlerGuard.h"
 #include "Crash/Introspection/Introspection.h"
 #include "Crash/Introspection/RelevantObjectsSimplifier.h"
 #include "Crash/MissingMasters.h"
@@ -120,23 +121,21 @@ namespace Crash
 
 	Callstack::Callstack(const ::EXCEPTION_RECORD& a_except, const ::CONTEXT* a_context)
 	{
-		// Self-heal for a null / near-null EXECUTE access violation (a call through a null or
-		// garbage function pointer). RtlCaptureStackBackTrace, called from inside this handler,
+		// Self-heal for an EXECUTE access violation (a call through a null or garbage function
+		// pointer). RtlCaptureStackBackTrace, called from inside this handler,
 		// would return only the handler + OS exception-dispatch frames, because the faulting
-		// frame's RIP (=0) has no unwind metadata for the walk to cross. The faulting CALL did
+		// frame's RIP has no unwind metadata for the walk to cross. The faulting CALL did
 		// push its return address at [RSP], whose code has valid unwind data, so reseed a reliable
 		// unwind from there: the resulting frames ARE the real culprit chain. We replace the
 		// captured frames entirely so every consumer (hybrid stack, throw location, thread role)
 		// sees the corrected stack instead of the handler.
-		const auto exceptionIp = reinterpret_cast<std::uintptr_t>(a_except.ExceptionAddress);
-		const bool isNullCall =
+		const bool isInvalidCall =
 			a_except.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
 			a_except.NumberParameters >= 1 &&
-			a_except.ExceptionInformation[0] == 8 &&  // execute
-			exceptionIp < 0x10000;
+			a_except.ExceptionInformation[0] == 8;  // execute
 
-		if (isNullCall && a_context) {
-			const auto recovered = recover_null_call_stack(*a_context);
+		if (isInvalidCall && a_context) {
+			const auto recovered = recover_invalid_call_stack(*a_context);
 			if (!recovered.empty()) {
 				_capturedFrames.clear();
 				_capturedFrames.reserve(recovered.size());
@@ -150,6 +149,11 @@ namespace Crash
 
 		auto [capturedFrames, success] = safe_capture_stacktrace();
 		_capturedFrames = std::move(capturedFrames);
+		if (_capturedFrames.empty() && a_context) {
+			for (const auto addr : unwind_from_context(*a_context)) {
+				_capturedFrames.emplace_back(addr);
+			}
+		}
 
 		try {
 			// Handle empty stacktrace (indicates capture failure due to stack corruption)
@@ -468,28 +472,35 @@ namespace Crash
 			}
 		}
 
-		// Handle a null / near-null EXECUTE access violation: a call/jmp through a null (or garbage)
+		DWORD mainThreadId{ 0 };
+
+		// Handle an EXECUTE access violation: a call/jmp through a null (or garbage)
 		// function pointer. There is nothing to disassemble at the fault IP, and the reliable stack
 		// unwinder cannot cross a frame whose RIP has no unwind metadata, so the probable callstack
 		// dead-ends in the OS exception dispatcher and the CrashLogger/ntdll frames at the top are the
 		// handler, not the cause. The faulting CALL did push its return address at [RSP], though, so
 		// we reseed a reliable unwind from there to name the true caller chain.
 		//
-		// Returns true if the violation was a null call. The corrected call stack itself is produced
+		// Returns true if the violation was such a call. The corrected call stack itself is produced
 		// by Callstack (reseeded from [RSP]); here we only annotate WHY the stack was healed, so the
 		// reader knows the OS-dispatch / CrashLogger handler frames were deliberately omitted.
-		bool print_null_call_analysis(
+		bool print_invalid_call_analysis(
 			spdlog::logger& a_log,
 			const ::EXCEPTION_RECORD& a_exception)
 		{
 			const auto ipValue = reinterpret_cast<std::uintptr_t>(a_exception.ExceptionAddress);
 			const bool isExecute = a_exception.ExceptionInformation[0] == 8;
-			if (!isExecute || ipValue >= 0x10000) {
+			if (!isExecute) {
 				return false;
 			}
 
 			a_log.critical("ACCESS VIOLATION ANALYSIS:"sv);
-			a_log.critical("\tRIP = 0x{:X} -- null function-pointer call (executed an unmapped address)."sv, ipValue);
+			if (ipValue < 0x10000) {
+				a_log.critical("\tRIP = 0x{:X} -- null function-pointer call (executed an unmapped address)."sv, ipValue);
+			} else {
+				a_log.critical("\tRIP = 0x{:X} -- call through a bad function pointer (executed an address that is not code)."sv, ipValue);
+				a_log.critical("\tThe object the pointer came from was probably freed or overwritten."sv);
+			}
 			a_log.critical("\tThe faulting frame has no unwind data, so the primary call stack below has"sv);
 			a_log.critical("\tbeen reseeded from the return address at [RSP]; the OS exception-dispatch"sv);
 			a_log.critical("\tand CrashLogger handler frames are omitted as they are not the cause."sv);
@@ -503,10 +514,10 @@ namespace Crash
 		{
 			const auto ip = a_exception.ExceptionAddress;
 
-			// Null / near-null EXECUTE access violations (a call/jmp through a null function pointer)
+			// EXECUTE access violations (a call/jmp through a bad function pointer)
 			// have nothing to disassemble at the fault IP, so they are annotated separately (the
 			// corrected call stack itself is reseeded inside Callstack).
-			if (print_null_call_analysis(a_log, a_exception)) {
+			if (print_invalid_call_analysis(a_log, a_exception)) {
 				return;
 			}
 
@@ -638,6 +649,10 @@ namespace Crash
 					EXCEPTION_CASE(EXCEPTION_STACK_OVERFLOW);
 				case CPP_EXCEPTION_CODE:
 					return " \"C++ Exception\""sv;
+				case STATUS_INVALID_CRUNTIME_PARAMETER:
+					return " \"STATUS_INVALID_CRUNTIME_PARAMETER\" (a C runtime function rejected its arguments)"sv;
+				case STATUS_FATAL_APP_EXIT:
+					return " \"STATUS_FATAL_APP_EXIT\" (abort() was called)"sv;
 				default:
 					return ""sv;
 				}
@@ -1044,6 +1059,19 @@ namespace Crash
 			}
 		}
 
+		[[nodiscard]] bool is_hyperv_host() noexcept
+		{
+			int regs[4]{};
+			__cpuid(regs, 0x40000000);
+			char vendor[13]{};
+			std::memcpy(vendor, &regs[1], 12);
+			if ("Microsoft Hv"sv != vendor) {
+				return false;
+			}
+			__cpuid(regs, 0x40000003);
+			return (regs[1] & 1) != 0;  // CreatePartitions: only the root partition has it
+		}
+
 		void print_sysinfo(spdlog::logger& a_log)
 		{
 			a_log.critical("SYSTEM SPECS:"sv);
@@ -1080,10 +1108,13 @@ namespace Crash
 				}
 			};
 
-			const auto gpus = iware::gpu::device_properties();
-			for (std::size_t i = 0; i < gpus.size(); ++i) {
-				const auto& gpu = gpus[i];
-				a_log.critical("\tGPU #{}: {} {}"sv, i + 1, vendor(gpu.vendor), gpu.name);
+			std::vector<std::string> gpus;  // Windows can list one GPU several times
+			for (const auto& gpu : iware::gpu::device_properties()) {
+				auto name = fmt::format("{} {}"sv, vendor(gpu.vendor), gpu.name);
+				if (std::find(gpus.begin(), gpus.end(), name) == gpus.end()) {
+					a_log.critical("\tGPU #{}: {}"sv, gpus.size() + 1, name);
+					gpus.push_back(std::move(name));
+				}
 			}
 
 			const auto gibibyte = [](std::uint64_t a_bytes) {
@@ -1105,7 +1136,7 @@ namespace Crash
 						static_cast<double>(pmc.WorkingSetSize) / (1024 * 1024),
 						static_cast<double>(pmc.PrivateUsage) / (1024 * 1024),
 						static_cast<double>(pmc.PeakWorkingSetSize) / (1024 * 1024));
-					a_log.critical("\tPAGE FAULTS: {} (Peak: {})"sv, pmc.PageFaultCount, pmc.PeakWorkingSetSize);
+					a_log.critical("\tPAGE FAULTS: {}"sv, pmc.PageFaultCount);
 				}
 			} catch (...) {
 				a_log.critical("\tPROCESS MEMORY: Unable to determine"sv);
@@ -1145,8 +1176,8 @@ namespace Crash
 				a_log.critical("\tGPU MEMORY: Unknown exception occurred"sv);
 			}
 
-			// Detect VM
-			if (VM::detect(VM::DISABLE(VM::GAMARUE))) {
+			// Detect VM. VMAware reports a PC that hosts Hyper-V as a guest.
+			if (!is_hyperv_host() && VM::detect(VM::DISABLE(VM::GAMARUE))) {
 				a_log.critical("\tDetected Virtual Machine: {} ({}%)"sv, VM::brand(VM::MULTIPLE), VM::percentage());
 			}
 		}
@@ -1286,6 +1317,9 @@ namespace Crash
 					indicators.emplace_back(label);
 				}
 			};
+			if (::GetCurrentThreadId() == mainThreadId) {
+				add_indicator("Main thread"sv);
+			}
 
 			const auto settings = Settings::GetSingleton();
 			if (settings) {
@@ -1306,7 +1340,7 @@ next_label:;
 			a_log.critical("\tThread Priority: {}"sv, priority);
 
 			if (indicators.empty()) {
-				a_log.critical("\tLikely Role: Unknown (main or worker thread)"sv);
+				a_log.critical("\tLikely Role: Unknown (worker thread)"sv);
 				return;
 			}
 
@@ -1318,6 +1352,27 @@ next_label:;
 				joined += indicators[i];
 			}
 			a_log.critical("\tLikely Role: {}"sv, joined);
+		}
+
+		void print_main_thread(spdlog::logger& a_log, const Callstack& a_callstack, std::span<const module_pointer> a_modules)
+		{
+			if (mainThreadId == 0 || mainThreadId == ::GetCurrentThreadId()) {
+				return;
+			}
+			const auto exe = reinterpret_cast<std::uintptr_t>(::GetModuleHandleW(nullptr));
+			for (const auto address : a_callstack.get_frame_addresses()) {
+				const auto mod = Introspection::get_module_for_pointer(address, a_modules);
+				if (mod && (mod->address() == exe || contains_case_insensitive(mod->path(), "SKSE/Plugins"sv))) {
+					return;
+				}
+			}
+			const auto data = CollectThreadData(mainThreadId, 0, a_modules, {}, {});
+			if (!data) {
+				return;
+			}
+			a_log.critical(""sv);
+			a_log.critical("MAIN THREAD (the crashed thread ran no game or plugin code; this one may show what the game was doing):"sv);
+			print_thread_stack(a_log, *data, a_modules);
 		}
 
 		void print_vrinfo(spdlog::logger& a_log)
@@ -1363,6 +1418,9 @@ next_label:;
 							char propValue[k_unMaxPropertyStringSize] = {};
 							ETrackedPropertyError error = TrackedProp_Success;
 							HMD->GetStringTrackedDeviceProperty(hmdIndex, prop, propValue, std::size(propValue), &error);
+							if (error == TrackedProp_UnknownProperty) {
+								return;
+							}
 
 							if (error == TrackedProp_Success && propValue[0] != '\0') {
 								a_log.critical("\t{}: {}"sv, name, propValue);
@@ -1455,16 +1513,18 @@ next_label:;
 		// (locks, bad linked lists, slow symbol loads). A hung handler freezes the game
 		// with an incomplete log, so a watchdog records where it stuck and ends the process.
 		constexpr DWORD HANDLER_TIMEOUT_MS = 120'000;
-		char handlerSection[64]{ "startup" };  // best-effort; read only by the watchdog
+		constexpr DWORD LOADER_LOCK_TIMEOUT_MS = 60'000;
+		constexpr DWORD LOADER_LOCK_WAIT_MS = 3'000;
+		constexpr std::size_t MAX_FALLBACK_FRAMES = 64;
+		std::atomic<DWORD> handlerTimeoutMs{ HANDLER_TIMEOUT_MS };
 		std::atomic_bool handlerDone{ false };
-		wchar_t handlerLogPath[MAX_PATH * 2]{};
 		HANDLE handlerStartEvent{ nullptr };
 
 		DWORD WINAPI HandlerWatchdog(LPVOID) noexcept
 		{
 			// Created at install time: starting a thread inside a crashing process is unreliable.
 			::WaitForSingleObject(handlerStartEvent, INFINITE);
-			for (DWORD waited = 0; waited < HANDLER_TIMEOUT_MS || ::IsDebuggerPresent(); waited += 250) {
+			for (DWORD waited = 0; waited < handlerTimeoutMs.load() || ::IsDebuggerPresent(); waited += 250) {
 				if (handlerDone.load()) {
 					return 0;
 				}
@@ -1473,20 +1533,10 @@ next_label:;
 			if (handlerDone.load()) {
 				return 0;
 			}
-			// Raw Win32 append: the spdlog sink is not safe to touch while the stuck thread owns it.
-			char msg[256]{};
-			const auto len = std::snprintf(msg, sizeof(msg),
-				"\n===== CRASH LOGGER TIMEOUT =====\nCrash analysis did not finish within %lu s; stuck in section: %s\nThe crash log above is incomplete.\n",
-				HANDLER_TIMEOUT_MS / 1000, handlerSection);
-			if (handlerLogPath[0] && len > 0) {
-				const auto file = ::CreateFileW(handlerLogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-					nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-				if (file != INVALID_HANDLE_VALUE) {
-					DWORD written = 0;
-					::WriteFile(file, msg, static_cast<DWORD>(len), &written, nullptr);
-					::CloseHandle(file);
-				}
-			}
+			char msg[128]{};
+			std::snprintf(msg, sizeof(msg), "===== CRASH LOGGER TIMEOUT =====\nCrash analysis did not finish within %lu s.",
+				handlerTimeoutMs.load() / 1000);
+			HandlerGuard::AppendNote(msg);
 			::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
 			return 0;
 		}
@@ -1516,6 +1566,7 @@ next_label:;
 
 			std::filesystem::path crashLogPath;
 			std::shared_ptr<spdlog::logger> log;
+			bool limitedSystem = false;
 
 			try {
 				const auto& debugConfig = Settings::GetSingleton()->GetDebug();
@@ -1532,26 +1583,46 @@ next_label:;
 				// the mutex below and freeze the game, so end the process (the log is flushed per section).
 				static std::atomic<DWORD> owner{ 0 };
 				if (owner.load() == ::GetCurrentThreadId()) {
+					char msg[160]{};
+					std::snprintf(msg, sizeof(msg), "===== CRASH LOGGER INTERNAL ERROR =====\nThe crash handler itself crashed: exception 0x%08lX at 0x%p.",
+						a_exception->ExceptionRecord->ExceptionCode, a_exception->ExceptionRecord->ExceptionAddress);
+					HandlerGuard::AppendNote(msg);
 					::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
 				}
 				static std::mutex sync;
 				const std::lock_guard l{ sync };
 				owner.store(::GetCurrentThreadId());
+				HandlerGuard::ContainCrtFailures();
 
 				// Create the log file before anything else so a failure later still leaves a file.
 				auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
 				log = logPtr;
 				crashLogPath = logPath;
 				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::LogOpened);
-				{
-					const auto wide = logPath.wstring();
-					if (wide.size() < std::size(handlerLogPath)) {
-						std::copy(wide.begin(), wide.end(), handlerLogPath);
-					}
-				}
+				HandlerGuard::SetLogPath(logPath.c_str());
 
 				const auto modules = Modules::get_loaded_modules();
 				const std::span cmodules{ modules.begin(), modules.end() };
+
+				std::optional<Callstack> callstack;
+				try {
+					callstack.emplace(*a_exception->ExceptionRecord, a_exception->ContextRecord);
+					for (const auto address : callstack->get_frame_addresses(MAX_FALLBACK_FRAMES)) {
+						const auto mod = Introspection::get_module_for_pointer(address, cmodules);
+						HandlerGuard::AddFallbackFrame(mod ? mod->name() : "<no module>"sv,
+							reinterpret_cast<std::uintptr_t>(address) - (mod ? mod->address() : 0));
+					}
+				} catch (...) {
+					// Callstack construction failed, continue without it
+				}
+
+				const bool shuttingDown = HandlerGuard::ProcessShuttingDown();
+				const bool loaderLockStuck = !shuttingDown && HandlerGuard::LoaderLockStuck(LOADER_LOCK_WAIT_MS);
+				if (loaderLockStuck) {
+					Crash::PDB::AvoidDllLoads();
+					handlerTimeoutMs = LOADER_LOCK_TIMEOUT_MS;
+				}
+				limitedSystem = shuttingDown || loaderLockStuck;
 
 				// Clean up old logs
 				const auto& debug = Settings::GetSingleton()->GetDebug();
@@ -1559,7 +1630,10 @@ next_label:;
 				clean_old_files(logPath.parent_path(), "crash-"sv, ".dmp", debug.maxMinidumps);
 
 				// Write minidump if requested
-				if (Settings::GetSingleton()->GetDebug().crashLogWriteMinidump) {
+				if (debug.crashLogWriteMinidump && loaderLockStuck) {
+					log->critical("Minidump skipped: Windows cannot write one while another thread holds the loader lock."sv);
+				} else if (debug.crashLogWriteMinidump) {
+					HandlerGuard::SetSection("write_minidump");
 					try {
 						auto dumpPath = logPath;
 						dumpPath.replace_extension(".dmp");
@@ -1580,7 +1654,7 @@ next_label:;
 					if (a_separate)
 						log->critical(""sv);
 					try {
-						std::snprintf(handlerSection, sizeof(handlerSection), "%s", a_name.c_str());
+						HandlerGuard::SetSection(a_name);
 						auto start = std::chrono::steady_clock::now();
 
 						a_functor();
@@ -1603,6 +1677,12 @@ next_label:;
 				if (faultInSymbolLookup) {
 					log->critical("Symbol names are omitted: the crash happened inside a Crash Logger symbol lookup."sv);
 				}
+				if (loaderLockStuck) {
+					log->critical("System details are omitted: another thread holds the Windows loader lock."sv);
+				}
+				if (shuttingDown) {
+					log->critical("The game was already exiting when this crash happened; system details are omitted."sv);
+				}
 				log->flush();
 
 				// Check for problematic modules early in crash log (for visibility in isolated crash log files)
@@ -1611,16 +1691,10 @@ next_label:;
 					log->flush();
 				}
 
-				// Construct callstack early so we can extract throw location for C++ exceptions
-				std::optional<Callstack> callstack;
 				std::string throwLocation;
-				try {
-					callstack.emplace(*a_exception->ExceptionRecord, a_exception->ContextRecord);
-					if (IsCppException(*a_exception->ExceptionRecord)) {
-						throwLocation = callstack->get_throw_location(cmodules);
-					}
-				} catch (...) {
-					// Callstack construction failed, continue without it
+				if (callstack && IsCppException(*a_exception->ExceptionRecord)) {
+					HandlerGuard::SetSection("throw_location");
+					throwLocation = callstack->get_throw_location(cmodules);
 				}
 
 				print([&]() { print_exception(*log, *a_exception->ExceptionRecord, cmodules, throwLocation, a_exception->ContextRecord); }, "print_exception");
@@ -1629,6 +1703,7 @@ next_label:;
 				Introspection::reset_analysis_state();
 
 				// Collect relevant objects from registers and stack (fast pass, no printing)
+				HandlerGuard::SetSection("collect_relevant_objects");
 				try {
 					// Collect from registers
 					const auto [regs, regAnalysis] = analyze_registers(*a_exception->ContextRecord, cmodules);
@@ -1665,9 +1740,11 @@ next_label:;
 
 				print([&]() { print_process_info(*log); }, "print_process_info");
 				print([&]() { print_thread_context(*log, callstack ? &(*callstack) : nullptr, cmodules); }, "print_thread_context");
-				print([&]() { print_sysinfo(*log); }, "print_sysinfo");
-				if (REL::Module::IsVR())
-					print([&]() { print_vrinfo(*log); }, "print_vrinfo");
+				if (!limitedSystem) {
+					print([&]() { print_sysinfo(*log); }, "print_sysinfo");
+					if (REL::Module::IsVR())
+						print([&]() { print_vrinfo(*log); }, "print_vrinfo");
+				}
 
 				print([&]() {
 					try {
@@ -1701,8 +1778,12 @@ next_label:;
 					}
 				},
 					"hybrid_callstack");
+				if (callstack) {
+					print([&]() { print_main_thread(*log, *callstack, cmodules); }, "print_main_thread", false);
+				}
 
 				// Analyze registers and stack first, then backfill, then print
+				HandlerGuard::SetSection("analyze_registers_and_stack");
 				try {
 					// Helper struct for uniform backfill processing
 					struct AnalysisBlock
@@ -1829,7 +1910,7 @@ next_label:;
 
 			// Upload crash log to pastebin if enabled
 			bool uploadedToWeb = false;
-			if (Settings::GetSingleton()->GetDebug().autoUploadCrashLog) {
+			if (!limitedSystem && Settings::GetSingleton()->GetDebug().autoUploadCrashLog) {
 				try {
 					const auto pasteUrl = upload_log_to_pastebin(crashLogPath);
 					if (!pasteUrl.empty()) {
@@ -1844,12 +1925,24 @@ next_label:;
 			}
 
 			// Auto-open crash log if enabled (skip if uploaded to web to avoid focus stealing)
-			if (!uploadedToWeb) {
+			if (!uploadedToWeb && !limitedSystem) {
 				auto_open_log(crashLogPath);
 			}
 
 			TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
 			return EXCEPTION_CONTINUE_SEARCH;
+		}
+
+		void ReportCrtFailure(unsigned long a_code, void* a_address)
+		{
+			::CONTEXT context{};
+			::RtlCaptureContext(&context);
+			::EXCEPTION_RECORD record{};
+			record.ExceptionCode = a_code;
+			record.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+			record.ExceptionAddress = a_address;
+			::EXCEPTION_POINTERS pointers{ &record, &context };
+			UnhandledExceptions(&pointers);  // logs + TerminateProcess; never returns
 		}
 
 		std::int32_t _stdcall VectoredExceptions(::EXCEPTION_POINTERS* a_exception) noexcept
@@ -1872,20 +1965,15 @@ next_label:;
 			}
 
 			// __fastfail and /GS-cookie failures bypass SetUnhandledExceptionFilter; VEH catches them.
-			// Guard prevents re-entry if logging itself trips a fast-fail.
+			// Continuing the search would end the process while another thread writes its report, so
+			// every one enters the handler, which waits for that report or stops on re-entry.
 			if (a_exception && a_exception->ExceptionRecord) {
 				switch (a_exception->ExceptionRecord->ExceptionCode) {
 				case 0xC0000409:  // STATUS_STACK_BUFFER_OVERRUN (__fastfail, /GS, abort)
 				case 0xC0000602:  // STATUS_FAIL_FAST_EXCEPTION
 				case 0xC0000374:  // STATUS_HEAP_CORRUPTION (RtlReportFatalFailure, same fastfail path)
-					{
-						static std::atomic_bool handling{ false };
-						bool expected = false;
-						if (handling.compare_exchange_strong(expected, true)) {
-							UnhandledExceptions(a_exception);  // logs + TerminateProcess; never returns
-						}
-						break;
-					}
+					UnhandledExceptions(a_exception);
+					break;
 				default:
 					break;
 				}
@@ -1969,6 +2057,8 @@ next_label:;
 			::SetThreadStackGuarantee(&stackGuarantee);
 		}
 
+		mainThreadId = ::GetCurrentThreadId();  // SKSE loads plugins on the main thread
+
 		// Report what the previous session left behind, then start recording this one.
 		Crash::Breadcrumb::Install(crashPath);
 
@@ -1989,6 +2079,8 @@ next_label:;
 		logger::info("installed crash handlers"sv);
 
 		InstallSecondChanceHook();
+		HandlerGuard::ReportCrtFailures(&ReportCrtFailure);
+		Crash::PDB::Preload();
 
 		// Start hotkey monitoring thread
 		StartHotkeyMonitoring();

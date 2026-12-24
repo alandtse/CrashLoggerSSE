@@ -326,6 +326,13 @@ namespace Crash::Modules
 			offset);
 	}
 
+	bool is_executable(const void* a_ptr) noexcept
+	{
+		MEMORY_BASIC_INFORMATION mbi{};
+		constexpr DWORD EXECUTE = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+		return ::VirtualQuery(a_ptr, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & EXECUTE) != 0;
+	}
+
 	auto get_loaded_modules()
 		-> std::vector<std::unique_ptr<Module>>
 	{
