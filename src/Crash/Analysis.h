@@ -102,17 +102,23 @@ namespace Crash
 		std::span<const FrameData> a_frame_data,
 		std::string_view a_indent = "\t"sv);
 
-	// Print a callstack from a list of addresses (for thread dumps)
-	void print_callstack(
-		spdlog::logger& a_log,
-		std::span<const void* const> a_frames,
-		std::span<const module_pointer> a_modules);
+	// Walks the callers of a_context with unwind metadata. Keeps the frames found before a fault.
+	[[nodiscard]] std::vector<const void*> unwind_from_context(
+		const ::CONTEXT& a_context,
+		std::size_t a_max_frames = 128);
 
-	// Recover the real caller chain of a null/near-null indirect call (execute access violation at
-	// RIP≈0). The faulting CALL pushed its return address at [RSP], which has valid unwind metadata,
+	// Like unwind_from_context, for a thread that may be running again: a_stack is a copy of its stack
+	// starting at a_context.Rsp.
+	[[nodiscard]] std::vector<const void*> unwind_from_stack_copy(
+		const ::CONTEXT& a_context,
+		std::span<const std::size_t> a_stack,
+		std::size_t a_max_frames = 128);
+
+	// Recover the real caller chain of a call to an invalid address (execute access violation).
+	// The faulting CALL pushed its return address at [RSP], which has valid unwind metadata,
 	// so a reliable virtual unwind can be reseeded from it. Returns frames starting at the caller of
-	// the faulting CALL; empty if RSP is invalid or no caller could be recovered.
-	[[nodiscard]] std::vector<const void*> recover_null_call_stack(
+	// the faulting CALL; empty if RSP is invalid or [RSP] is not executable.
+	[[nodiscard]] std::vector<const void*> recover_invalid_call_stack(
 		const ::CONTEXT& a_context,
 		std::size_t a_max_frames = 128);
 

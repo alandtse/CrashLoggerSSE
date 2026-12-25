@@ -63,6 +63,8 @@ set(sources
         src/Crash/FileHash.h
         src/Crash/CrashHandler.cpp
         src/Crash/CrashHandler.h
+        src/Crash/HandlerGuard.cpp
+        src/Crash/HandlerGuard.h
         src/Crash/ThreadDump.cpp
         src/Crash/ThreadDump.h
         src/Crash/CommonHeader.cpp

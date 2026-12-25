@@ -52,7 +52,7 @@ namespace Crash
 		// Takes the thread's registers and top of stack while it is suspended. A suspended thread may
 		// hold the heap, loader or logger lock, so nothing here allocates or takes a lock: anything
 		// that does (symbols, strings, logging) would deadlock the dump the moment it needs that lock.
-		bool CaptureThread(DWORD a_threadId, ThreadSnapshot& a_out) noexcept
+		bool CaptureThread(DWORD a_threadId, ::CONTEXT& a_ctx, std::span<std::size_t> a_stack, std::size_t& a_stackCount) noexcept
 		{
 			const auto thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
 				FALSE, a_threadId);
@@ -61,9 +61,9 @@ namespace Crash
 			}
 			bool ok = false;
 			if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
-				a_out.ctx.ContextFlags = CONTEXT_FULL;
-				if (GetThreadContext(thread, &a_out.ctx)) {
-					a_out.stackCount = ReadStack(a_out.ctx.Rsp, a_out.stack, sizeof(a_out.stack)) / sizeof(std::size_t);
+				a_ctx.ContextFlags = CONTEXT_FULL;
+				if (GetThreadContext(thread, &a_ctx)) {
+					a_stackCount = ReadStack(a_ctx.Rsp, a_stack.data(), a_stack.size_bytes()) / sizeof(std::size_t);
 					ok = true;
 				}
 				ResumeThread(thread);
@@ -76,14 +76,24 @@ namespace Crash
 	std::optional<ThreadData> CollectThreadData(DWORD threadId, size_t index,
 		std::span<const module_pointer> a_modules, const std::string& processName, const std::filesystem::path& pluginDir)
 	{
-		ThreadData data{ threadId, index, {}, 0, std::make_shared<ThreadSnapshot>() };
+		constexpr std::size_t UNWIND_QWORDS = 32768;  // 256KB
+		constexpr std::size_t SCAN_QWORDS = 512;      // 4KB
 
-		if (!CaptureThread(threadId, *data.snapshot)) {
+		ThreadData data{ threadId, index, {}, 0, std::make_shared<ThreadSnapshot>() };
+		auto& snapshot = *data.snapshot;
+		snapshot.stack.resize(UNWIND_QWORDS);
+
+		std::size_t stackCount = 0;
+		if (!CaptureThread(threadId, snapshot.ctx, snapshot.stack, stackCount)) {
 			return std::nullopt;
 		}
 
 		// The thread is running again; everything below is free to allocate.
-		const auto& ctx = data.snapshot->ctx;
+		const auto& ctx = snapshot.ctx;
+		snapshot.stack.resize(stackCount);
+		snapshot.callers = unwind_from_stack_copy(ctx, snapshot.stack);
+		snapshot.stack.resize(std::min(stackCount, SCAN_QWORDS));
+		snapshot.stack.shrink_to_fit();
 		try {
 			const auto rip_mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(ctx.Rip), a_modules);
 			if (rip_mod && rip_mod->in_range(reinterpret_cast<void*>(ctx.Rip))) {
@@ -95,8 +105,7 @@ namespace Crash
 				}
 			}
 
-			for (std::size_t i = 0; i < data.snapshot->stackCount; ++i) {
-				const auto addr = data.snapshot->stack[i];
+			for (const auto addr : snapshot.stack) {
 				const auto mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(addr), a_modules);
 				if (mod && mod->in_range(reinterpret_cast<void*>(addr))) {
 					std::string modName(mod->name().data(), mod->name().size());
@@ -116,10 +125,15 @@ namespace Crash
 		return data;
 	}
 
+	void print_thread_stack(spdlog::logger& a_log, const ThreadData& a_data, std::span<const module_pointer> a_modules)
+	{
+		print_hybrid_callstack(a_log, a_data.snapshot->callers, a_data.snapshot->stack, a_modules);
+	}
+
 	void DumpSingleThread(spdlog::logger& a_log, const ThreadData& data,
 		std::span<const module_pointer> a_modules)
 	{
-		a_log.critical("===== THREAD {} (ID: {}) ====="sv, data.index, data.id);
+		a_log.critical("===== THREAD {} (ID: {}){} ====="sv, data.index, data.id, data.id == mainThreadId ? " [MAIN THREAD]"sv : ""sv);
 
 		if (!data.snapshot) {
 			a_log.critical("	No thread snapshot"sv);
@@ -130,27 +144,14 @@ namespace Crash
 		try {
 			const auto& ctx = data.snapshot->ctx;
 
+			// Each thread has its own registers, so a "See RAX" must not point at another thread's.
+			Introspection::reset_analysis_state();
 			// Print registers WITH introspection (shared DRY code)
 			print_registers_safe(a_log, ctx, a_modules);
 			a_log.critical(""sv);
 
-			a_log.critical("	CALLSTACK:"sv);
 			try {
-				// RIP first, then return addresses found in the captured stack
-				std::vector<const void*> frames;
-				constexpr size_t MAX_FRAMES = 64;
-				frames.reserve(MAX_FRAMES + 1);
-				frames.push_back(reinterpret_cast<const void*>(ctx.Rip));
-
-				for (std::size_t i = 0; i < data.snapshot->stackCount && frames.size() < MAX_FRAMES + 1; ++i) {
-					const auto addr = data.snapshot->stack[i];
-					const auto mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(addr), a_modules);
-					if (mod && mod->in_range(reinterpret_cast<void*>(addr))) {
-						frames.push_back(reinterpret_cast<const void*>(addr));
-					}
-				}
-
-				print_callstack(a_log, frames, a_modules);
+				print_thread_stack(a_log, data, a_modules);
 			} catch (const std::exception& e) {
 				a_log.critical("		Callstack error: {}"sv, e.what());
 			} catch (...) {
@@ -235,9 +236,12 @@ namespace Crash
 				}
 			}
 
-			// Sort threads: by priority descending (2 > 1 > 0), then by index
+			// Sort threads: main thread first, then by priority descending (2 > 1 > 0), then by index
 			std::sort(threadDataList.begin(), threadDataList.end(),
 				[](const ThreadData& a, const ThreadData& b) {
+					if ((a.id == mainThreadId) != (b.id == mainThreadId)) {
+						return a.id == mainThreadId;
+					}
 					if (a.priority != b.priority) {
 						return a.priority > b.priority;
 					}

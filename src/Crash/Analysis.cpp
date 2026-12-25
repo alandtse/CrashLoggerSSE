@@ -127,6 +127,37 @@ namespace Crash
 		print_registers(a_log, a_context, a_modules, analysis);
 	}
 
+	namespace
+	{
+		void print_stack_rows(
+			spdlog::logger& a_log,
+			std::span<const std::size_t> a_stack,
+			const std::vector<std::vector<std::string>>& a_blocks)
+		{
+			const auto format = "\t[RSP+{:<"s +
+			                    fmt::to_string(fmt::format("{:X}"sv, (a_stack.size() - 1) * sizeof(std::size_t)).length()) +
+			                    "X}] 0x{:<16X} {}"s;
+			constexpr std::size_t MIN_ZERO_RUN = 3;
+
+			std::size_t row = 0;
+			std::size_t nextRow = 0;
+			for (const auto& block : a_blocks) {
+				for (const auto& data : block) {
+					if (row == nextRow) {
+						const auto rest = a_stack.subspan(row);
+						const auto zeros = static_cast<std::size_t>(
+							std::ranges::find_if(rest, [](auto a_value) { return a_value != 0; }) - rest.begin());
+						const bool collapse = zeros >= MIN_ZERO_RUN;
+						nextRow += collapse ? zeros : 1;
+						a_log.critical(fmt::runtime(format), row * sizeof(std::size_t), a_stack[row],
+							collapse ? fmt::format("(size_t) [0] x{}, through RSP+{:X}"sv, zeros, (nextRow - 1) * sizeof(std::size_t)) : data);
+					}
+					++row;
+				}
+			}
+		}
+	}
+
 	// Print stack with pre-analyzed results
 	void print_stack(
 		spdlog::logger& a_log,
@@ -143,23 +174,7 @@ namespace Crash
 		const auto& stack = *stack_opt;
 
 		a_log.critical("STACK:"sv);
-
-		const auto format = [&]() {
-			return "\t[RSP+{:<"s +
-			       fmt::to_string(fmt::format("{:X}"sv, (stack.size() - 1) * sizeof(std::size_t)).length()) +
-			       "X}] 0x{:<16X} {}"s;
-		}();
-
-		// Print the pre-analyzed backfilled results
-		std::size_t global_idx = 0;
-		for (std::size_t block_idx = 0; block_idx < pre_analyzed_blocks.size(); ++block_idx) {
-			const auto& analysis = pre_analyzed_blocks[block_idx];
-			for (std::size_t i = 0; i < analysis.size(); ++i) {
-				const auto& data = analysis[i];
-				a_log.critical(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data);
-				++global_idx;
-			}
-		}
+		print_stack_rows(a_log, stack, pre_analyzed_blocks);
 	}
 
 	// Print stack with on-the-fly analysis
@@ -203,25 +218,7 @@ namespace Crash
 
 		try {
 			const auto stack = get_stack_info_safe(a_context, max_stack_bytes);
-
-			const auto format = [&]() {
-				return "\t[RSP+{:<"s +
-				       fmt::to_string(fmt::format("{:X}"sv, (stack.size() - 1) * sizeof(std::size_t)).length()) +
-				       "X}] 0x{:<16X} {}"s;
-			}();
-
-			const auto all_analysis_results = analyze_stack_blocks(stack, a_modules);
-
-			// Print the analyzed results
-			std::size_t global_idx = 0;
-			for (std::size_t block_idx = 0; block_idx < all_analysis_results.size(); ++block_idx) {
-				const auto& analysis = all_analysis_results[block_idx];
-				for (std::size_t i = 0; i < analysis.size(); ++i) {
-					const auto& data = analysis[i];
-					a_log.critical(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data);
-					++global_idx;
-				}
-			}
+			print_stack_rows(a_log, stack, analyze_stack_blocks(stack, a_modules));
 		} catch (const std::exception& e) {
 			a_log.critical("\tFailed to analyze stack: {}"sv, e.what());
 		} catch (...) {
@@ -237,7 +234,7 @@ namespace Crash
 		const Modules::Module* a_module)
 	{
 		if (!a_module || !a_module->in_range(a_address)) {
-			return ""s;
+			return Modules::is_executable(a_address) ? "<no module: likely a hook trampoline>"s : "<no module>"s;
 		}
 
 		try {
@@ -292,35 +289,101 @@ namespace Crash
 		}
 	}
 
-	// Print a callstack from a list of addresses (for thread dumps)
-	void print_callstack(
-		spdlog::logger& a_log,
-		std::span<const void* const> a_frames,
-		std::span<const module_pointer> a_modules)
+	namespace
 	{
-		// Build frame data
-		std::vector<FrameData> frame_data;
-		frame_data.reserve(a_frames.size());
+		bool unwind_one_frame(::CONTEXT& a_context)
+		{
+			DWORD64 imageBase = 0;
+			auto* const fn = ::RtlLookupFunctionEntry(a_context.Rip, &imageBase, nullptr);
+			if (fn == nullptr) {
+				return false;  // leaf function / no unwind data
+			}
 
-		for (const auto addr : a_frames) {
-			try {
-				const auto mod = Introspection::get_module_for_pointer(addr, a_modules);
-				const auto frame_info = mod ? format_stack_frame(addr, mod) : ""s;
-				frame_data.push_back({ addr, mod, frame_info });
-			} catch (...) {
-				frame_data.push_back({ addr, nullptr, "[frame lookup error]"s });
+			PVOID handlerData = nullptr;
+			DWORD64 establisherFrame = 0;
+			::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, a_context.Rip, fn, &a_context,
+				&handlerData, &establisherFrame, nullptr);
+			return true;
+		}
+
+		void unwind_frames(::CONTEXT a_context, void** a_out, std::size_t a_max, std::size_t& a_count)
+		{
+			while (a_count < a_max && a_context.Rip != 0) {
+				a_out[a_count++] = reinterpret_cast<void*>(a_context.Rip);
+				if (!unwind_one_frame(a_context)) {
+					break;
+				}
 			}
 		}
 
-		// Use shared printing logic
-		print_callstack_impl(a_log, frame_data, "\t"sv);
-	}
+		bool return_from_leaf(::CONTEXT& a_context)
+		{
+			const auto caller = *reinterpret_cast<const DWORD64*>(a_context.Rsp);
+			if (!Modules::is_executable(reinterpret_cast<const void*>(caller))) {
+				return false;
+			}
+			a_context.Rip = caller;
+			a_context.Rsp += sizeof(caller);
+			return true;
+		}
 
-	namespace
-	{
+		void redirect_to_copy(::CONTEXT& a_context, std::uintptr_t a_original, std::span<const std::size_t> a_copy)
+		{
+			const auto copy = reinterpret_cast<std::uintptr_t>(a_copy.data());
+			for (auto* const reg : { &a_context.Rsp, &a_context.Rbp, &a_context.Rbx, &a_context.Rsi, &a_context.Rdi,
+					 &a_context.R12, &a_context.R13, &a_context.R14, &a_context.R15 }) {
+				if (*reg - a_original < a_copy.size_bytes()) {
+					*reg += copy - a_original;
+				}
+			}
+		}
+
+		void unwind_stack_copy(::CONTEXT a_context, std::span<const std::size_t> a_copy, void** a_out, std::size_t a_max, std::size_t& a_count)
+		{
+			constexpr std::size_t HOME_SPACE = 4 * sizeof(DWORD64);
+			const auto original = a_context.Rsp;
+			const auto copy = reinterpret_cast<std::uintptr_t>(a_copy.data());
+			while (a_count < a_max && a_context.Rip != 0) {
+				a_out[a_count++] = reinterpret_cast<void*>(a_context.Rip);
+				// Each step restores registers from the stack, so they point at the original again.
+				redirect_to_copy(a_context, original, a_copy);
+				const bool isTopFrame = a_count == 1;
+				if (!unwind_one_frame(a_context) && !(isTopFrame && return_from_leaf(a_context))) {
+					break;
+				}
+				// A function may save registers in its caller's home space, just above its return address.
+				const auto offset = a_context.Rsp - copy;
+				if (offset > a_copy.size_bytes() || a_copy.size_bytes() - offset < HOME_SPACE) {
+					break;
+				}
+			}
+		}
+
+		bool safe_unwind(const ::CONTEXT& a_context, void** a_out, std::size_t a_max, std::size_t& a_count) noexcept
+		{
+			a_count = 0;
+			__try {
+				unwind_frames(a_context, a_out, a_max, a_count);
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
+		bool safe_unwind_stack_copy(const ::CONTEXT& a_context, std::span<const std::size_t> a_copy, void** a_out, std::size_t a_max, std::size_t& a_count) noexcept
+		{
+			a_count = 0;
+			__try {
+				unwind_stack_copy(a_context, a_copy, a_out, a_max, a_count);
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
 		// Reseed a reliable virtual unwind from the return address a faulting CALL pushed at [RSP].
-		// Used to recover the true caller chain of a null/near-null indirect call, where the normal
-		// unwinder dead-ends because the fault frame's RIP (=0) has no unwind metadata.
+		// Used to recover the true caller chain of a call to an invalid address, where the normal
+		// unwinder dead-ends because the fault frame's RIP has no unwind metadata.
 		//
 		// Kept free of any object that requires unwinding (no std:: containers, no destructors) so
 		// the function is legal to wrap in __try/__except (MSVC C2712). Results are written into the
@@ -332,7 +395,7 @@ namespace Crash
 				// The faulting CALL pushed its return address at [RSP]; that is the real caller.
 				const auto retSlot = reinterpret_cast<void* const*>(a_context.Rsp);
 				void* const caller = *retSlot;  // may fault if RSP is invalid -> caught below
-				if (caller == nullptr || a_max == 0) {
+				if (a_max == 0 || !Modules::is_executable(caller)) {
 					return true;
 				}
 
@@ -341,25 +404,7 @@ namespace Crash
 				ctx.Rip = reinterpret_cast<DWORD64>(caller);
 				ctx.Rsp = a_context.Rsp + sizeof(void*);
 
-				a_out[a_count++] = caller;
-
-				while (a_count < a_max && ctx.Rip != 0) {
-					DWORD64 imageBase = 0;
-					auto* const fn = ::RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
-					if (fn == nullptr) {
-						break;  // leaf function / no unwind data -> stop the reliable walk
-					}
-
-					PVOID handlerData = nullptr;
-					DWORD64 establisherFrame = 0;
-					::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx,
-						&handlerData, &establisherFrame, nullptr);
-
-					if (ctx.Rip == 0) {
-						break;
-					}
-					a_out[a_count++] = reinterpret_cast<void*>(ctx.Rip);
-				}
+				unwind_frames(ctx, a_out, a_max, a_count);
 				return true;
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
 				return false;  // stack walk faulted; caller keeps whatever was collected
@@ -367,19 +412,32 @@ namespace Crash
 		}
 	}
 
-	std::vector<const void*> recover_null_call_stack(const ::CONTEXT& a_context, std::size_t a_max_frames)
+	std::vector<const void*> unwind_from_context(const ::CONTEXT& a_context, std::size_t a_max_frames)
 	{
-		std::vector<const void*> result;
-		if (a_max_frames == 0) {
-			return result;
+		std::vector<void*> buffer(a_max_frames, nullptr);
+		std::size_t count = 0;
+		(void)safe_unwind(a_context, buffer.data(), a_max_frames, count);
+		return { buffer.begin(), buffer.begin() + count };
+	}
+
+	std::vector<const void*> unwind_from_stack_copy(const ::CONTEXT& a_context, std::span<const std::size_t> a_stack, std::size_t a_max_frames)
+	{
+		if (a_stack.empty()) {
+			return { reinterpret_cast<const void*>(a_context.Rip) };
 		}
 
 		std::vector<void*> buffer(a_max_frames, nullptr);
 		std::size_t count = 0;
-		if (safe_reseed_unwind_from_rsp(a_context, buffer.data(), a_max_frames, count)) {
-			result.assign(buffer.begin(), buffer.begin() + count);
-		}
-		return result;
+		(void)safe_unwind_stack_copy(a_context, a_stack, buffer.data(), a_max_frames, count);
+		return { buffer.begin(), buffer.begin() + count };
+	}
+
+	std::vector<const void*> recover_invalid_call_stack(const ::CONTEXT& a_context, std::size_t a_max_frames)
+	{
+		std::vector<void*> buffer(a_max_frames, nullptr);
+		std::size_t count = 0;
+		(void)safe_reseed_unwind_from_rsp(a_context, buffer.data(), a_max_frames, count);
+		return { buffer.begin(), buffer.begin() + count };
 	}
 
 	std::vector<const void*> scan_stack_for_frames(
@@ -401,14 +459,7 @@ namespace Crash
 				continue;
 			}
 
-			MEMORY_BASIC_INFORMATION mbi{};
-			if (!VirtualQuery(addr, &mbi, sizeof(mbi))) {
-				continue;
-			}
-			const auto protect = mbi.Protect & 0xFF;
-			const bool executable = protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
-			                        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
-			if (!executable) {
+			if (!Modules::is_executable(addr)) {
 				continue;
 			}
 			if (!seen.insert(addr).second) {
@@ -435,20 +486,16 @@ namespace Crash
 		frames.reserve(a_max_total_frames);
 		std::unordered_set<const void*> seen;
 
-		auto push_frame = [&](const void* a_addr, HybridFrameSource a_source) {
-			if (!a_addr) {
-				return;
-			}
-			if (seen.insert(a_addr).second) {
-				frames.push_back({ a_addr, a_source });
-			}
-		};
+		// Repeats show recursion, but in a chain over the limit they would push out the outer callers.
+		const bool keepRepeats = a_probable_frames.size() <= a_max_total_frames;
 
 		for (const auto addr : a_probable_frames) {
 			if (frames.size() >= a_max_total_frames) {
 				return frames;
 			}
-			push_frame(addr, HybridFrameSource::Probable);
+			if (addr && (seen.insert(addr).second || keepRepeats)) {
+				frames.push_back({ addr, HybridFrameSource::Probable });
+			}
 		}
 
 		if (a_stack.empty()) {
@@ -488,7 +535,7 @@ namespace Crash
 		for (const auto addr : frames) {
 			try {
 				const auto mod = Introspection::get_module_for_pointer(addr, a_modules);
-				const auto frame_info = mod ? format_stack_frame(addr, mod) : ""s;
+				const auto frame_info = format_stack_frame(addr, mod);
 				frame_data.push_back({ addr, mod, frame_info });
 			} catch (...) {
 				frame_data.push_back({ addr, nullptr, "[frame lookup error]"s });
@@ -525,9 +572,14 @@ namespace Crash
 		source_tags.reserve(frames.size());
 		for (const auto& frame : frames) {
 			try {
-				const auto mod = Introspection::get_module_for_pointer(frame.address, a_modules);
-				auto frame_info = mod ? format_stack_frame(frame.address, mod) : ""s;
-				frame_data.push_back({ frame.address, mod, std::move(frame_info) });
+				const auto known = std::ranges::find(frame_data, frame.address, &FrameData::address);
+				if (known != frame_data.end()) {
+					frame_data.push_back(FrameData{ *known });
+				} else {
+					const auto mod = Introspection::get_module_for_pointer(frame.address, a_modules);
+					auto frame_info = format_stack_frame(frame.address, mod);
+					frame_data.push_back({ frame.address, mod, std::move(frame_info) });
+				}
 				source_tags.push_back(frame.source == HybridFrameSource::Probable ? 'P' : 'S');
 			} catch (...) {
 				frame_data.push_back({ frame.address, nullptr, "[frame lookup error]"s });

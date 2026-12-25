@@ -169,14 +169,14 @@ namespace Crash::Modules
 					});
 
 				auto result = super::get_frame_info(a_frame);
-				const auto assemblyStr = assembly(a_frame.address());
+				const bool hasAssembly = result.find('\t') != std::string::npos;
 				if (it != _offset2ID.rend()) {
 					result += fmt::format(
 						" -> {}+0x{:X}"sv,
 						it->id,
 						offset - it->offset);
 				}
-				return fmt::format("{}\t{}", result, assemblyStr);
+				return hasAssembly ? result : fmt::format("{}\t{}", result, assembly(a_frame.address()));
 			}
 
 		private:
@@ -324,6 +324,13 @@ namespace Crash::Modules
 		return fmt::format(
 			"+{:07X}"sv,
 			offset);
+	}
+
+	bool is_executable(const void* a_ptr) noexcept
+	{
+		MEMORY_BASIC_INFORMATION mbi{};
+		constexpr DWORD EXECUTE = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+		return ::VirtualQuery(a_ptr, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT && (mbi.Protect & EXECUTE) != 0;
 	}
 
 	auto get_loaded_modules()

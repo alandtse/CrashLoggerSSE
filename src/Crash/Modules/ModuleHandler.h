@@ -60,6 +60,8 @@ namespace Crash
 			std::string _path;
 		};
 
+		[[nodiscard]] bool is_executable(const void* a_ptr) noexcept;
+
 		[[nodiscard]] auto get_loaded_modules()
 			-> std::vector<std::unique_ptr<Module>>;
 	}

@@ -18,16 +18,16 @@ namespace Crash
 
 		// Reset introspection state for a new crash analysis
 		// Should be called once at the beginning of crash analysis, not per block
-		// Thread-safe: can be called from any thread
+		// Each thread has its own state, so this only affects reports written by the calling thread
 		void reset_analysis_state() noexcept;
 
 		// Analyze data and return introspection results
-		// Thread-safe: uses parallel execution with internal mutex protection
+		// A value whose analysis faults becomes "<analysis failed>"; the rest are still analyzed
 		// The seen_objects map persists across multiple analyze_data() calls until reset_analysis_state()
 		[[nodiscard]] std::vector<std::string> analyze_data(
 			std::span<const std::size_t> a_data,
 			std::span<const std::unique_ptr<Modules::Module>> a_modules,
-			std::function<std::string(size_t)> a_label_generator = nullptr);
+			std::function<std::string(size_t)> a_label_generator);
 
 		// Backfill void* entries in analysis results with known object information
 		void backfill_void_pointers(std::vector<std::string>& a_results, std::span<const std::size_t> a_addresses);
