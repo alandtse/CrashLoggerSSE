@@ -486,20 +486,16 @@ namespace Crash
 		frames.reserve(a_max_total_frames);
 		std::unordered_set<const void*> seen;
 
-		auto push_frame = [&](const void* a_addr, HybridFrameSource a_source) {
-			if (!a_addr) {
-				return;
-			}
-			if (seen.insert(a_addr).second) {
-				frames.push_back({ a_addr, a_source });
-			}
-		};
+		// Repeats show recursion, but in a chain over the limit they would push out the outer callers.
+		const bool keepRepeats = a_probable_frames.size() <= a_max_total_frames;
 
 		for (const auto addr : a_probable_frames) {
 			if (frames.size() >= a_max_total_frames) {
 				return frames;
 			}
-			push_frame(addr, HybridFrameSource::Probable);
+			if (addr && (seen.insert(addr).second || keepRepeats)) {
+				frames.push_back({ addr, HybridFrameSource::Probable });
+			}
 		}
 
 		if (a_stack.empty()) {
@@ -576,9 +572,14 @@ namespace Crash
 		source_tags.reserve(frames.size());
 		for (const auto& frame : frames) {
 			try {
-				const auto mod = Introspection::get_module_for_pointer(frame.address, a_modules);
-				auto frame_info = format_stack_frame(frame.address, mod);
-				frame_data.push_back({ frame.address, mod, std::move(frame_info) });
+				const auto known = std::ranges::find(frame_data, frame.address, &FrameData::address);
+				if (known != frame_data.end()) {
+					frame_data.push_back(FrameData{ *known });
+				} else {
+					const auto mod = Introspection::get_module_for_pointer(frame.address, a_modules);
+					auto frame_info = format_stack_frame(frame.address, mod);
+					frame_data.push_back({ frame.address, mod, std::move(frame_info) });
+				}
 				source_tags.push_back(frame.source == HybridFrameSource::Probable ? 'P' : 'S');
 			} catch (...) {
 				frame_data.push_back({ frame.address, nullptr, "[frame lookup error]"s });
