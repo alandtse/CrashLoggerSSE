@@ -123,14 +123,7 @@ namespace Crash
 
 	Callstack::Callstack(const ::EXCEPTION_RECORD& a_except, const ::CONTEXT* a_context)
 	{
-		// Self-heal for an EXECUTE access violation (a call through a null or garbage function
-		// pointer). RtlCaptureStackBackTrace, called from inside this handler,
-		// would return only the handler + OS exception-dispatch frames, because the faulting
-		// frame's RIP has no unwind metadata for the walk to cross. The faulting CALL did
-		// push its return address at [RSP], whose code has valid unwind data, so reseed a reliable
-		// unwind from there: the resulting frames ARE the real culprit chain. We replace the
-		// captured frames entirely so every consumer (hybrid stack, throw location, thread role)
-		// sees the corrected stack instead of the handler.
+		// The faulting RIP of a bad call cannot be unwound, so its frames must be replaced before anything reads _frames.
 		const bool isInvalidCall =
 			a_except.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
 			a_except.NumberParameters >= 1 &&
@@ -1571,6 +1564,25 @@ next_label:;
 			}
 		}
 
+		// The first thread in owns the report until it ends the process, uploads included. A fault
+		// inside the handler on that thread ends the process (the log is flushed per section).
+		void claim_report(const ::EXCEPTION_RECORD& a_fault)
+		{
+			static std::atomic<DWORD> owner{ 0 };
+			DWORD current = 0;
+			if (owner.compare_exchange_strong(current, ::GetCurrentThreadId())) {
+				return;
+			}
+			if (current != ::GetCurrentThreadId()) {
+				::Sleep(INFINITE);
+			}
+			char msg[160]{};
+			std::snprintf(msg, sizeof(msg), "===== CRASH LOGGER INTERNAL ERROR =====\nThe crash handler itself crashed: exception 0x%08lX at 0x%p.",
+				a_fault.ExceptionCode, a_fault.ExceptionAddress);
+			HandlerGuard::AppendNote(msg);
+			::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
+		}
+
 		std::int32_t __stdcall UnhandledExceptions(::EXCEPTION_POINTERS* a_exception) noexcept
 		{
 			// Stack overflow path: when the original crash is a stack overflow, the
@@ -1609,20 +1621,7 @@ next_label:;
 				if (handlerStartEvent) {
 					::SetEvent(handlerStartEvent);  // start the watchdog before any analysis can hang
 				}
-				// The first thread in owns the report until it ends the process, uploads included. A fault
-				// inside the handler on that thread ends the process (the log is flushed per section).
-				static std::atomic<DWORD> owner{ 0 };
-				DWORD current = 0;
-				if (!owner.compare_exchange_strong(current, ::GetCurrentThreadId())) {
-					if (current != ::GetCurrentThreadId()) {
-						::Sleep(INFINITE);
-					}
-					char msg[160]{};
-					std::snprintf(msg, sizeof(msg), "===== CRASH LOGGER INTERNAL ERROR =====\nThe crash handler itself crashed: exception 0x%08lX at 0x%p.",
-						a_exception->ExceptionRecord->ExceptionCode, a_exception->ExceptionRecord->ExceptionAddress);
-					HandlerGuard::AppendNote(msg);
-					::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
-				}
+				claim_report(*a_exception->ExceptionRecord);
 				HandlerGuard::ContainCrtFailures();
 
 				// Create the log file before anything else so a failure later still leaves a file.

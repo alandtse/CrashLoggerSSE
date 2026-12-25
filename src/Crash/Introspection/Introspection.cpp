@@ -2703,15 +2703,10 @@ namespace Crash::Introspection
 			bool backfill_logged_this_crash = false;
 		};
 
-		// One per thread: a freeze dump can still be running when another thread starts a crash report,
-		// and sharing the maps would make each report refer to the other's registers.
 		[[nodiscard]] AnalysisState& analysis_state()
 		{
-			static thread_local AnalysisState* state = nullptr;
-			if (!state) {
-				state = new AnalysisState;
-			}
-			return *state;
+			static thread_local AnalysisState state;
+			return state;
 		}
 
 		[[nodiscard]] std::string generate_current_label()
