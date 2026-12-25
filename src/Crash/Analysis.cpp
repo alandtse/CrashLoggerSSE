@@ -340,6 +340,7 @@ namespace Crash
 
 		void unwind_stack_copy(::CONTEXT a_context, std::span<const std::size_t> a_copy, void** a_out, std::size_t a_max, std::size_t& a_count)
 		{
+			constexpr std::size_t HOME_SPACE = 4 * sizeof(DWORD64);
 			const auto original = a_context.Rsp;
 			const auto copy = reinterpret_cast<std::uintptr_t>(a_copy.data());
 			while (a_count < a_max && a_context.Rip != 0) {
@@ -350,7 +351,9 @@ namespace Crash
 				if (!unwind_one_frame(a_context) && !(isTopFrame && return_from_leaf(a_context))) {
 					break;
 				}
-				if (a_context.Rsp - copy > a_copy.size_bytes()) {
+				// A function may save registers in its caller's home space, just above its return address.
+				const auto offset = a_context.Rsp - copy;
+				if (offset > a_copy.size_bytes() || a_copy.size_bytes() - offset < HOME_SPACE) {
 					break;
 				}
 			}
