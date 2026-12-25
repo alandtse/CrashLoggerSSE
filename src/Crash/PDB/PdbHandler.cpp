@@ -683,6 +683,10 @@ namespace Crash
 
 			~PdbSession()
 			{
+				// CoUninitialize can unload msdia140.dll, so nothing from it may be released after that.
+				globalSymbol.Release();
+				pSession.Release();
+				pSource.Release();
 				if (com_initialized_here) {
 					CoUninitialize();
 				}
