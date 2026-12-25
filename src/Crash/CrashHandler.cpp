@@ -15,6 +15,7 @@
 #include "Crash/Modules/ModuleHandler.h"
 #include "Crash/PDB/PdbHandler.h"
 #include "Crash/ProblematicModules.h"
+#include "Crash/PrologueTrampoline.h"
 #include "Crash/ThreadDump.h"
 #include "dxgi1_4.h"
 #include <Settings.h>
@@ -1907,18 +1908,6 @@ next_label:;
 			return g_raiseException(a_record, a_context, a_firstChance);
 		}
 
-		struct RaiseExceptionTrampoline final : Xbyak::CodeGenerator
-		{
-			RaiseExceptionTrampoline(std::span<const std::uint8_t> a_displaced, std::uintptr_t a_resume)
-			{
-				for (const auto byte : a_displaced) {
-					db(byte);
-				}
-				jmp(ptr[rip]);
-				dq(a_resume);
-			}
-		};
-
 		void InstallSecondChanceHook()
 		{
 			auto* const target = reinterpret_cast<std::uint8_t*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
@@ -1932,7 +1921,7 @@ next_label:;
 
 			// The first 16 bytes are the two movs and the test, all position-independent.
 			constexpr std::size_t kDisplaced = 16;
-			RaiseExceptionTrampoline stub({ target, kDisplaced }, reinterpret_cast<std::uintptr_t>(target) + kDisplaced);
+			PrologueTrampoline stub({ target, kDisplaced }, reinterpret_cast<std::uintptr_t>(target) + kDisplaced);
 			stub.ready();
 			g_raiseException = reinterpret_cast<RaiseException_t>(SKSE::GetTrampoline().allocate(stub));
 

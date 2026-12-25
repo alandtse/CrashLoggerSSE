@@ -1,5 +1,6 @@
 #include "Crash/ModelDemandTracker.h"
 
+#include "Crash/PrologueTrampoline.h"
 #include "Settings.h"
 
 namespace Crash::ModelDemandTracker
@@ -82,18 +83,6 @@ namespace Crash::ModelDemandTracker
 
 			return g_original(a_modelPath, a_modelOut, a_args);
 		}
-
-		// Re-emits the displaced prologue (push rdi; sub rsp, 0x30) and resumes after it.
-		struct EntryTrampoline final : Xbyak::CodeGenerator
-		{
-			explicit EntryTrampoline(std::uintptr_t a_resume)
-			{
-				push(rdi);
-				sub(rsp, 0x30);
-				jmp(ptr[rip]);
-				dq(a_resume);
-			}
-		};
 	}
 
 	void Install()
@@ -115,7 +104,7 @@ namespace Crash::ModelDemandTracker
 
 		auto& trampoline = SKSE::GetTrampoline();
 
-		EntryTrampoline stub(target.address() + kExpected.size());
+		PrologueTrampoline stub(kExpected, target.address() + kExpected.size());
 		stub.ready();
 		g_original = reinterpret_cast<Demand_t>(trampoline.allocate(stub));
 

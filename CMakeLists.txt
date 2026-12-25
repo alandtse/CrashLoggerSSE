@@ -46,6 +46,7 @@ set(sources
         src/Crash/PDB/PdbHandler.h
         src/Crash/ProblematicModules.cpp
         src/Crash/ProblematicModules.h
+        src/Crash/PrologueTrampoline.h
         src/Crash/ModelPathLookup.cpp
         src/Crash/ModelPathLookup.h
         src/Crash/ModelDemandTracker.cpp
