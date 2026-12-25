@@ -434,17 +434,10 @@ namespace Crash
 
 	std::vector<const void*> recover_invalid_call_stack(const ::CONTEXT& a_context, std::size_t a_max_frames)
 	{
-		std::vector<const void*> result;
-		if (a_max_frames == 0) {
-			return result;
-		}
-
 		std::vector<void*> buffer(a_max_frames, nullptr);
 		std::size_t count = 0;
-		if (safe_reseed_unwind_from_rsp(a_context, buffer.data(), a_max_frames, count)) {
-			result.assign(buffer.begin(), buffer.begin() + count);
-		}
-		return result;
+		(void)safe_reseed_unwind_from_rsp(a_context, buffer.data(), a_max_frames, count);
+		return { buffer.begin(), buffer.begin() + count };
 	}
 
 	std::vector<const void*> scan_stack_for_frames(
