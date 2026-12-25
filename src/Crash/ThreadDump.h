@@ -15,6 +15,8 @@ namespace spdlog
 
 namespace Crash
 {
+	extern DWORD mainThreadId;
+
 	// Raw state of a thread captured while it was suspended (plain data, no allocation).
 	struct ThreadSnapshot
 	{

@@ -21,7 +21,6 @@
 namespace Crash
 {
 	extern std::filesystem::path crashPath;
-	extern DWORD mainThreadId;
 	// Static variables for hotkey monitoring
 	static std::atomic<bool> g_stopHotkeyThread{ false };
 	static std::jthread g_hotkeyThread;

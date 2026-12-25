@@ -19,7 +19,6 @@ namespace Crash::FreezeWatchdog
 		std::atomic<std::uint64_t> g_lastBeat{ 0 };
 		std::atomic<bool> g_outstanding{ false };
 		std::atomic<bool> g_crashing{ false };
-		std::atomic<DWORD> g_mainThread{ 0 };
 		std::atomic<bool> g_firstBeat{ false };
 		std::atomic<bool> g_saveLoading{ false };
 		std::atomic<bool> g_loadingMenu{ false };
@@ -91,10 +90,8 @@ namespace Crash::FreezeWatchdog
 		{
 			g_outstanding = true;
 			SKSE::GetTaskInterface()->AddTask([]() {
-				const auto id = ::GetCurrentThreadId();
-				g_mainThread = id;
 				if (!g_firstBeat.exchange(true)) {
-					logger::info("Freeze watchdog: first heartbeat on thread {}"sv, id);
+					logger::info("Freeze watchdog: first heartbeat on thread {}"sv, ::GetCurrentThreadId());
 				}
 				g_lastBeat = awake_ms();
 				const auto ui = RE::UI::GetSingleton();
@@ -229,7 +226,7 @@ namespace Crash::FreezeWatchdog
 					stalling = true;
 					t0 = now;
 					proc0 = process_cpu_ms();
-					main0 = thread_cpu_ms(g_mainThread);
+					main0 = thread_cpu_ms(mainThreadId);
 					continue;
 				}
 				const auto sample = now - t0;
@@ -251,7 +248,7 @@ namespace Crash::FreezeWatchdog
 					continue;
 				}
 
-				const auto mainNow = thread_cpu_ms(g_mainThread);
+				const auto mainNow = thread_cpu_ms(mainThreadId);
 				std::string mainCpu = "unavailable";
 				if (main0 && mainNow >= main0) {
 					const auto used = mainNow - main0;
@@ -280,7 +277,7 @@ namespace Crash::FreezeWatchdog
 					"Process CPU while stalled: {} ms/s against a healthy baseline of {} ms/s ({})\n"
 					"Main thread CPU while stalled: {}\n"
 					"Threshold applied: {} s ({})",
-					how, g_mainThread.load(), stall / 1000,
+					how, mainThreadId, stall / 1000,
 					foreground ? "yes" : "no (always-active/VR)",
 					g_saveLoading.load() ? "in progress" : "no", g_loadingMenu.load() ? "open" : "closed",
 					g_firstBeat.load() ? "" : ", game still starting",
@@ -304,7 +301,6 @@ namespace Crash::FreezeWatchdog
 			return;
 		}
 		g_requireForeground = !always_active();
-		g_mainThread = ::GetCurrentThreadId();  // SKSE messages arrive on the main thread
 		g_lastBeat = awake_ms();
 		static LoadingMenuTracker loadingMenuTracker;
 		if (const auto ui = RE::UI::GetSingleton()) {
