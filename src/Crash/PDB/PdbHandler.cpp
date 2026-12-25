@@ -813,6 +813,29 @@ namespace Crash
 			}
 		};
 
+		[[nodiscard]] static CComPtr<IDiaSymbol> find_containing_function(IDiaSession* a_session, DWORD a_rva)
+		{
+			CComPtr<IDiaSymbol> function;
+			DWORD start = 0;
+			ULONGLONG length = 0;
+			if (a_session->findSymbolByRVA(a_rva, SymTagFunction, &function) != S_OK ||
+				function->get_relativeVirtualAddress(&start) != S_OK ||
+				function->get_length(&length) != S_OK ||
+				a_rva < start || a_rva - start >= length) {
+				return nullptr;
+			}
+			return function;
+		}
+
+		[[nodiscard]] static bool have_same_start(IDiaSymbol* a_lhs, IDiaSymbol* a_rhs)
+		{
+			DWORD lhsStart = 0;
+			DWORD rhsStart = 0;
+			return a_lhs->get_relativeVirtualAddress(&lhsStart) == S_OK &&
+			       a_rhs->get_relativeVirtualAddress(&rhsStart) == S_OK &&
+			       lhsStart == rhsStart;
+		}
+
 		//https://stackoverflow.com/questions/68412597/determining-source-code-filename-and-line-for-function-using-visual-studio-pdb
 		std::string pdb_details(std::string_view a_name, uintptr_t a_offset, bool a_isData)
 		{
@@ -852,7 +875,14 @@ namespace Crash
 			}
 
 			CComPtr<IDiaSymbol> publicSymbol;
-			if (session.pSession->findSymbolByRVA(rva, SymTagEnum::SymTagPublicSymbol, &publicSymbol) == S_OK) {
+			const bool hasPublicSymbol = session.pSession->findSymbolByRVA(rva, SymTagEnum::SymTagPublicSymbol, &publicSymbol) == S_OK;
+			const auto function = a_isData ? CComPtr<IDiaSymbol>{} : find_containing_function(session.pSession, rva);
+			// A file-local function has no public symbol, so the nearest one names a different function.
+			if (function && !(hasPublicSymbol && have_same_start(publicSymbol, function))) {
+				return processSymbol(function, session.pSession, rva, a_name, a_offset, result);
+			}
+
+			if (hasPublicSymbol) {
 				if (a_isData) {
 					BOOL isCode = FALSE;
 					DWORD start = 0;
@@ -864,31 +894,13 @@ namespace Crash
 						return result;
 					}
 				}
-				auto publicResult = processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, result);
-
-				// Log the public result (already demangled in processSymbol)
-				logger::info("Public symbol found for {}+{:07X}: {}", a_name, a_offset, publicResult);
-
-				DWORD privateRva;
-				CComPtr<IDiaSymbol> privateSymbol;
-				if (publicSymbol->get_targetRelativeVirtualAddress(&privateRva) == S_OK &&
-					session.pSession->findSymbolByRVA(privateRva, SymTagEnum::SymTagFunction, &privateSymbol) == S_OK) {
-					auto privateResult = processSymbol(privateSymbol, session.pSession, privateRva, a_name, a_offset, result);
-
-					// Log the private result (already demangled in processSymbol)
-					logger::info("Private symbol found for {}+{:07X}: {}", a_name, a_offset, privateResult);
-
-					// Combine results
-					if (!privateResult.empty() && !publicResult.empty()) {
-						result = fmt::format("{}\t{}", privateResult, publicResult);
-					} else if (!privateResult.empty()) {
-						result = privateResult;
-					} else {
-						result = publicResult;
+				DWORD targetRva = 0;
+				if (publicSymbol->get_targetRelativeVirtualAddress(&targetRva) == S_OK) {
+					if (const auto target = find_containing_function(session.pSession, targetRva)) {
+						return processSymbol(target, session.pSession, targetRva, a_name, a_offset, result);
 					}
-				} else {
-					result = publicResult;
 				}
+				processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, result);
 			} else {
 				logger::info("No public symbol found for {}+{:07X}", a_name, a_offset);
 			}
@@ -918,8 +930,8 @@ namespace Crash
 			const auto rva = static_cast<DWORD>(a_offset);
 			HRESULT hr = S_OK;
 
-			CComPtr<IDiaSymbol> funcSymbol;
-			if (FAILED(hr = session.pSession->findSymbolByRVA(rva, SymTagFunction, &funcSymbol)) || !funcSymbol) {
+			const auto funcSymbol = find_containing_function(session.pSession, rva);
+			if (!funcSymbol) {
 				return result;
 			}
 
