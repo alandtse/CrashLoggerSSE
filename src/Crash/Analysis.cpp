@@ -289,47 +289,70 @@ namespace Crash
 		}
 	}
 
-	// Print a callstack from a list of addresses (for thread dumps)
-	void print_callstack(
-		spdlog::logger& a_log,
-		std::span<const void* const> a_frames,
-		std::span<const module_pointer> a_modules)
-	{
-		// Build frame data
-		std::vector<FrameData> frame_data;
-		frame_data.reserve(a_frames.size());
-
-		for (const auto addr : a_frames) {
-			try {
-				const auto mod = Introspection::get_module_for_pointer(addr, a_modules);
-				const auto frame_info = format_stack_frame(addr, mod);
-				frame_data.push_back({ addr, mod, frame_info });
-			} catch (...) {
-				frame_data.push_back({ addr, nullptr, "[frame lookup error]"s });
-			}
-		}
-
-		// Use shared printing logic
-		print_callstack_impl(a_log, frame_data, "\t"sv);
-	}
-
 	namespace
 	{
+		bool unwind_one_frame(::CONTEXT& a_context)
+		{
+			DWORD64 imageBase = 0;
+			auto* const fn = ::RtlLookupFunctionEntry(a_context.Rip, &imageBase, nullptr);
+			if (fn == nullptr) {
+				return false;  // leaf function / no unwind data
+			}
+
+			PVOID handlerData = nullptr;
+			DWORD64 establisherFrame = 0;
+			::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, a_context.Rip, fn, &a_context,
+				&handlerData, &establisherFrame, nullptr);
+			return true;
+		}
+
 		void unwind_frames(::CONTEXT a_context, void** a_out, std::size_t a_max, std::size_t& a_count)
 		{
 			while (a_count < a_max && a_context.Rip != 0) {
 				a_out[a_count++] = reinterpret_cast<void*>(a_context.Rip);
-
-				DWORD64 imageBase = 0;
-				auto* const fn = ::RtlLookupFunctionEntry(a_context.Rip, &imageBase, nullptr);
-				if (fn == nullptr) {
-					break;  // leaf function / no unwind data -> stop the reliable walk
+				if (!unwind_one_frame(a_context)) {
+					break;
 				}
+			}
+		}
 
-				PVOID handlerData = nullptr;
-				DWORD64 establisherFrame = 0;
-				::RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, a_context.Rip, fn, &a_context,
-					&handlerData, &establisherFrame, nullptr);
+		bool return_from_leaf(::CONTEXT& a_context)
+		{
+			const auto caller = *reinterpret_cast<const DWORD64*>(a_context.Rsp);
+			if (!Modules::is_executable(reinterpret_cast<const void*>(caller))) {
+				return false;
+			}
+			a_context.Rip = caller;
+			a_context.Rsp += sizeof(caller);
+			return true;
+		}
+
+		void redirect_to_copy(::CONTEXT& a_context, std::uintptr_t a_original, std::span<const std::size_t> a_copy)
+		{
+			const auto copy = reinterpret_cast<std::uintptr_t>(a_copy.data());
+			for (auto* const reg : { &a_context.Rsp, &a_context.Rbp, &a_context.Rbx, &a_context.Rsi, &a_context.Rdi,
+					 &a_context.R12, &a_context.R13, &a_context.R14, &a_context.R15 }) {
+				if (*reg - a_original < a_copy.size_bytes()) {
+					*reg += copy - a_original;
+				}
+			}
+		}
+
+		void unwind_stack_copy(::CONTEXT a_context, std::span<const std::size_t> a_copy, void** a_out, std::size_t a_max, std::size_t& a_count)
+		{
+			const auto original = a_context.Rsp;
+			const auto copy = reinterpret_cast<std::uintptr_t>(a_copy.data());
+			while (a_count < a_max && a_context.Rip != 0) {
+				a_out[a_count++] = reinterpret_cast<void*>(a_context.Rip);
+				// Each step restores registers from the stack, so they point at the original again.
+				redirect_to_copy(a_context, original, a_copy);
+				const bool isTopFrame = a_count == 1;
+				if (!unwind_one_frame(a_context) && !(isTopFrame && return_from_leaf(a_context))) {
+					break;
+				}
+				if (a_context.Rsp - copy > a_copy.size_bytes()) {
+					break;
+				}
 			}
 		}
 
@@ -338,6 +361,17 @@ namespace Crash
 			a_count = 0;
 			__try {
 				unwind_frames(a_context, a_out, a_max, a_count);
+				return true;
+			} __except (EXCEPTION_EXECUTE_HANDLER) {
+				return false;
+			}
+		}
+
+		bool safe_unwind_stack_copy(const ::CONTEXT& a_context, std::span<const std::size_t> a_copy, void** a_out, std::size_t a_max, std::size_t& a_count) noexcept
+		{
+			a_count = 0;
+			__try {
+				unwind_stack_copy(a_context, a_copy, a_out, a_max, a_count);
 				return true;
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
 				return false;
@@ -380,6 +414,18 @@ namespace Crash
 		std::vector<void*> buffer(a_max_frames, nullptr);
 		std::size_t count = 0;
 		(void)safe_unwind(a_context, buffer.data(), a_max_frames, count);
+		return { buffer.begin(), buffer.begin() + count };
+	}
+
+	std::vector<const void*> unwind_from_stack_copy(const ::CONTEXT& a_context, std::span<const std::size_t> a_stack, std::size_t a_max_frames)
+	{
+		if (a_stack.empty()) {
+			return { reinterpret_cast<const void*>(a_context.Rip) };
+		}
+
+		std::vector<void*> buffer(a_max_frames, nullptr);
+		std::size_t count = 0;
+		(void)safe_unwind_stack_copy(a_context, a_stack, buffer.data(), a_max_frames, count);
 		return { buffer.begin(), buffer.begin() + count };
 	}
 
