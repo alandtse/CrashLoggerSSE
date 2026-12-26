@@ -43,6 +43,8 @@ namespace Crash::Breadcrumb
 			if (file == INVALID_HANDLE_VALUE) {
 				return nullptr;
 			}
+			// Windows refuses to truncate while a leftover game process maps the file, so the records are also cleared below.
+			::SetEndOfFile(file);
 			const auto mapping = ::CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, SIZE, nullptr);
 			::CloseHandle(file);
 			if (!mapping) {
