@@ -880,7 +880,7 @@ namespace Crash
 								plugins.push_back({ std::string(m), std::nullopt, std::nullopt });
 							}
 						}
-						plugins.back().md5 = Crash::FileHash::CachedMd5(filename);
+						plugins.back().md5 = Crash::FileHash::Md5(filename);
 					}
 				} catch (const std::exception& e) {
 					a_log.critical("Skipping module {}:{}"sv, m, e.what());
@@ -1242,7 +1242,7 @@ namespace Crash
 				wchar_t exePath[MAX_PATH];
 				if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
 					const std::filesystem::path exe_path(exePath);
-					const auto hash = Crash::FileHash::CachedMd5(exe_path);
+					const auto hash = Crash::FileHash::Md5(exe_path);
 					a_log.critical("\tExecutable MD5: {}"sv, hash);
 
 					// Also get file size and timestamp
