@@ -859,7 +859,6 @@ namespace Crash
 				std::string name;
 				std::optional<REL::Version> version;
 				std::optional<std::string> version_str;  // fallback raw/string version
-				std::string md5;
 			};
 
 			std::vector<PluginInfo> plugins;
@@ -880,7 +879,6 @@ namespace Crash
 								plugins.push_back({ std::string(m), std::nullopt, std::nullopt });
 							}
 						}
-						plugins.back().md5 = Crash::FileHash::CachedMd5(filename);
 					}
 				} catch (const std::exception& e) {
 					a_log.critical("Skipping module {}:{}"sv, m, e.what());
@@ -892,6 +890,15 @@ namespace Crash
 				[=](const PluginInfo& a_lhs, const PluginInfo& a_rhs) { return ci(a_lhs.name, a_rhs.name); });
 
 			for (const auto& p : plugins) {
+				// A hash can stall on the disk until the watchdog ends the process, which drops unflushed lines.
+				a_log.flush();
+				const auto md5 = [&]() -> std::string {
+					try {
+						return Crash::FileHash::Md5(std::filesystem::path{ Crash::PDB::sPluginPath } / p.name);
+					} catch (...) {
+						return "<hash failed>";
+					}
+				}();
 				if (p.version) {
 					const auto ver = [&]() {
 						if (p.version) {
@@ -911,11 +918,11 @@ namespace Crash
 						}
 						return ""s;
 					}();
-					a_log.critical("\t{}{} md5:{}"sv, p.name, ver, p.md5);
+					a_log.critical("\t{}{} md5:{}"sv, p.name, ver, md5);
 				} else if (p.version_str) {
-					a_log.critical("\t{} v{} md5:{}"sv, p.name, *p.version_str, p.md5);
+					a_log.critical("\t{} v{} md5:{}"sv, p.name, *p.version_str, md5);
 				} else {
-					a_log.critical("\t{} md5:{}"sv, p.name, p.md5);
+					a_log.critical("\t{} md5:{}"sv, p.name, md5);
 				}
 			}
 		}
@@ -1242,7 +1249,7 @@ namespace Crash
 				wchar_t exePath[MAX_PATH];
 				if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
 					const std::filesystem::path exe_path(exePath);
-					const auto hash = Crash::FileHash::CachedMd5(exe_path);
+					const auto hash = Crash::FileHash::Md5(exe_path);
 					a_log.critical("\tExecutable MD5: {}"sv, hash);
 
 					// Also get file size and timestamp
@@ -1930,7 +1937,7 @@ next_label:;
 		{
 			const auto code = a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0u;
 
-			// Record fatal-class exceptions with raw writes so a later session can tell whether
+			// Record fatal-class exceptions so a later session can tell whether
 			// the process died before our handler ran.
 			if (Crash::Breadcrumb::IsFatalClass(code)) {
 				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::FatalException, code,
