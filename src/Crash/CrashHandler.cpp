@@ -1930,7 +1930,7 @@ next_label:;
 		{
 			const auto code = a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0u;
 
-			// Record fatal-class exceptions with raw writes so a later session can tell whether
+			// Record fatal-class exceptions so a later session can tell whether
 			// the process died before our handler ran.
 			if (Crash::Breadcrumb::IsFatalClass(code)) {
 				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::FatalException, code,

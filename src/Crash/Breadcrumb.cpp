@@ -23,19 +23,42 @@ namespace Crash::Breadcrumb
 		constexpr std::size_t MILESTONE_SLOTS = 6;
 		constexpr std::size_t TOTAL_SLOTS = MILESTONE_SLOTS + RING_SLOTS;
 
-		HANDLE g_file{ INVALID_HANDLE_VALUE };
+		Record* g_records{ nullptr };
 		std::atomic<std::uint32_t> g_seq{ 0 };
 		std::atomic<std::uint32_t> g_ring{ 0 };
 
 		void write_slot(std::size_t a_slot, const Record& a_record) noexcept
 		{
-			if (g_file == INVALID_HANDLE_VALUE) {
-				return;
+			if (g_records) {
+				g_records[a_slot] = a_record;
 			}
-			OVERLAPPED ov{};
-			ov.Offset = static_cast<DWORD>(a_slot * sizeof(Record));
-			DWORD written = 0;
-			::WriteFile(g_file, &a_record, sizeof(a_record), &written, &ov);
+		}
+
+		// Mapped and locked in memory: a crumb must not wait for the disk or fault again inside the exception handler.
+		Record* map_records(const std::filesystem::path& a_path) noexcept
+		{
+			constexpr DWORD SIZE = TOTAL_SLOTS * sizeof(Record);
+			const auto file = ::CreateFileW(a_path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+				nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (file == INVALID_HANDLE_VALUE) {
+				return nullptr;
+			}
+			const auto mapping = ::CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, SIZE, nullptr);
+			::CloseHandle(file);
+			if (!mapping) {
+				return nullptr;
+			}
+			const auto records = static_cast<Record*>(::MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, SIZE));
+			::CloseHandle(mapping);
+			if (!records) {
+				return nullptr;
+			}
+			if (!::VirtualLock(records, SIZE)) {
+				::UnmapViewOfFile(records);
+				return nullptr;
+			}
+			std::fill_n(records, TOTAL_SLOTS, Record{});
+			return records;
 		}
 
 		std::vector<Record> read_previous(const std::filesystem::path& a_path)
@@ -128,10 +151,9 @@ namespace Crash::Breadcrumb
 		try {
 			const auto path = a_dir / "crashlogger-breadcrumb.bin";
 			report_previous(read_previous(path));
-			g_file = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-				nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (g_file == INVALID_HANDLE_VALUE) {
-				logger::warn("Could not open crash breadcrumb file {}"sv, path.string());
+			g_records = map_records(path);
+			if (!g_records) {
+				logger::warn("Could not map crash breadcrumb file {}"sv, path.string());
 			} else {
 				// The game exits through TerminateProcess, so a clean-exit marker never runs; a
 				// heartbeat lets the next session see how long this one stayed alive.
