@@ -1165,9 +1165,10 @@ namespace Crash
 				a_log.critical("\tGPU MEMORY: Unknown exception occurred"sv);
 			}
 
-			// Detect VM
-			if (VM::detect(VM::DISABLE(VM::GAMARUE))) {
-				a_log.critical("\tDetected Virtual Machine: {} ({}%)"sv, VM::brand(VM::MULTIPLE), VM::percentage());
+			// VM::TIMER waits for a new thread, so it ends or hangs the report when the crash keeps threads from starting.
+			const auto skipped = [] { return VM::DISABLE(VM::GAMARUE, VM::TIMER); };
+			if (VM::detect(skipped())) {
+				a_log.critical("\tDetected Virtual Machine: {} ({}%)"sv, VM::brand(VM::MULTIPLE, skipped()), VM::percentage(skipped()));
 			}
 		}
 
