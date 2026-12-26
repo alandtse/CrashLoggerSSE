@@ -1058,19 +1058,6 @@ namespace Crash
 			}
 		}
 
-		[[nodiscard]] bool is_hyperv_host() noexcept
-		{
-			int regs[4]{};
-			__cpuid(regs, 0x40000000);
-			char vendor[13]{};
-			std::memcpy(vendor, &regs[1], 12);
-			if ("Microsoft Hv"sv != vendor) {
-				return false;
-			}
-			__cpuid(regs, 0x40000003);
-			return (regs[1] & 1) != 0;  // CreatePartitions: only the root partition has it
-		}
-
 		void print_sysinfo(spdlog::logger& a_log)
 		{
 			a_log.critical("SYSTEM SPECS:"sv);
@@ -1178,8 +1165,8 @@ namespace Crash
 				a_log.critical("\tGPU MEMORY: Unknown exception occurred"sv);
 			}
 
-			// Detect VM. VMAware reports a PC that hosts Hyper-V as a guest.
-			if (!is_hyperv_host() && VM::detect(VM::DISABLE(VM::GAMARUE))) {
+			// Detect VM
+			if (VM::detect(VM::DISABLE(VM::GAMARUE))) {
 				a_log.critical("\tDetected Virtual Machine: {} ({}%)"sv, VM::brand(VM::MULTIPLE), VM::percentage());
 			}
 		}

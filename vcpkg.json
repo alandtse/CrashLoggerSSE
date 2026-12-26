@@ -48,15 +48,11 @@
   "default-features": [
     "plugin"
   ],
-  "builtin-baseline": "7a6bb52bfd8eba088f8bf5cae70ca8d81503e42e",
+  "builtin-baseline": "9eec002df1cd109f8f104cd966a763daf9751489",
   "overrides": [
     {
-      "name": "fmt",
-      "version": "12.1.0"
-    },
-    {
-      "name": "spdlog",
-      "version": "1.16.0"
+      "name": "openvr",
+      "version": "2.12.14"
     }
   ]
 }

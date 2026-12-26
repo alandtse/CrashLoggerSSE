@@ -1,7 +1,7 @@
 {
   "name": "vmaware",
-  "version-string": "1.9",
-  "port-version": 1,
+  "version-string": "2.8.2",
+  "port-version": 0,
   "description": "VMAware (VM + Aware) is a cross-platform C++ library for virtual machine detection.",
   "homepage": "https://github.com/kernelwernel/VMAware"
 }
