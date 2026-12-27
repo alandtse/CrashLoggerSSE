@@ -1,5 +1,4 @@
 #include "Crash/CrashHandler.h"
-#include "Crash/FileHash.h"
 #include "Crash/FreezeWatchdog.h"
 #include "Crash/ModelDemandTracker.h"
 #include "Crash/ModelPathLookup.h"
@@ -184,10 +183,8 @@ namespace
 		if (!GetMessagingInterface()->RegisterListener([](MessagingInterface::Message* message) {
 				switch (message->type) {
 				// Skyrim lifecycle events.
-				case MessagingInterface::kPostLoad:  // Called after all plugins have finished running SKSEPlugin_Load.
-													 // It is now safe to do multithreaded operations, or operations against other plugins.
-					Crash::FileHash::StartBackgroundHashing();
-					break;
+				case MessagingInterface::kPostLoad:      // Called after all plugins have finished running SKSEPlugin_Load.
+														 // It is now safe to do multithreaded operations, or operations against other plugins.
 				case MessagingInterface::kPostPostLoad:  // Called after all kPostLoad message handlers have run.
 				case MessagingInterface::kInputLoaded:   // Called when all game data has been found.
 					break;

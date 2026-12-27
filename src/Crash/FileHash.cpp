@@ -1,13 +1,7 @@
 #include "Crash/FileHash.h"
 
-#include "Crash/Modules/ModuleHandler.h"
-#include "Crash/PDB/PdbHandler.h"
-
-#include <atomic>
 #include <bcrypt.h>
 #include <memory>
-#include <thread>
-#include <vector>
 
 namespace Crash::FileHash
 {
@@ -15,18 +9,6 @@ namespace Crash::FileHash
 	{
 		constexpr std::size_t READ_CHUNK = 1 << 20;
 		constexpr ULONG MD5_LENGTH = 16;
-
-		struct Entry
-		{
-			std::string name;
-			std::filesystem::path path;
-			std::string md5;
-			std::atomic<bool> ready{ false };
-		};
-
-		// Entries must not be added or resized once published: the crash handler reads them without a lock.
-		std::vector<Entry> g_entries;
-		std::atomic<bool> g_published{ false };
 
 		class OffHeapBuffer
 		{
@@ -83,28 +65,6 @@ namespace Crash::FileHash
 			}();
 			return provider;
 		}
-
-		[[nodiscard]] std::vector<Entry> modules_to_hash()
-		{
-			const std::filesystem::path pluginDir{ Crash::PDB::sPluginPath };
-			const auto exeName = util::module_name();
-			std::vector<std::pair<std::string, std::filesystem::path>> selected;
-			for (const auto& module : Modules::get_loaded_modules()) {
-				const std::string name{ module->name() };
-				if (string::iequals(name, exeName)) {
-					selected.emplace_back(name, std::filesystem::path{ module->path() });
-				} else if (std::error_code ec; std::filesystem::exists(pluginDir / name, ec)) {
-					selected.emplace_back(name, pluginDir / name);
-				}
-			}
-
-			std::vector<Entry> entries(selected.size());
-			for (std::size_t i = 0; i < selected.size(); ++i) {
-				entries[i].name = std::move(selected[i].first);
-				entries[i].path = std::move(selected[i].second);
-			}
-			return entries;
-		}
 	}
 
 	std::string Md5(const std::filesystem::path& a_path)
@@ -159,50 +119,5 @@ namespace Crash::FileHash
 	void Preload()
 	{
 		(void)md5_provider();
-	}
-
-	void StartBackgroundHashing()
-	{
-		static std::atomic<bool> started{ false };
-		if (started.exchange(true)) {
-			return;
-		}
-
-		std::thread([]() {
-			::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-			try {
-				g_entries = modules_to_hash();
-				g_published.store(true, std::memory_order_release);
-				std::size_t hashed = 0;
-				for (auto& entry : g_entries) {
-					auto md5 = Md5(entry.path);
-					if (md5.starts_with('<')) {
-						logger::warn("Could not hash {}: {}"sv, entry.name, md5);
-						continue;
-					}
-					entry.md5 = std::move(md5);
-					entry.ready.store(true, std::memory_order_release);
-					++hashed;
-				}
-				logger::info("Hashed {} of {} modules for crash logs"sv, hashed, g_entries.size());
-			} catch (const std::exception& e) {
-				logger::warn("Background module hashing failed: {}"sv, e.what());
-			} catch (...) {
-				logger::warn("Background module hashing failed"sv);
-			}
-		}).detach();
-	}
-
-	std::string CachedMd5(const std::filesystem::path& a_path)
-	{
-		if (g_published.load(std::memory_order_acquire)) {
-			const auto name = a_path.filename().string();
-			for (const auto& entry : g_entries) {
-				if (string::iequals(entry.name, name) && entry.ready.load(std::memory_order_acquire)) {
-					return entry.md5;
-				}
-			}
-		}
-		return Md5(a_path);
 	}
 }
