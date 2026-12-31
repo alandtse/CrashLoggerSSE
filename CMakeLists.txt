@@ -253,7 +253,12 @@ endif()
 # #######################################################################################################################
 # # Configure target DLL
 # #######################################################################################################################
+include(FetchContent)
+FetchContent_Declare(EmbedLicenses GIT_REPOSITORY https://github.com/alandtse/embed-licenses.git GIT_TAG v0.2.0)
+FetchContent_MakeAvailable(EmbedLicenses)
+
 add_commonlibsse_plugin(${PROJECT_NAME} SOURCES ${headers} ${sources})
+target_embed_licenses(${PROJECT_NAME} BUNDLED extern/* "${CommonLibPath}/extern/*" licenses/* EXCLUDE boost-cmake boost-uninstall catch2)
 
 add_library("${PROJECT_NAME}::${PROJECT_NAME}" ALIAS "${PROJECT_NAME}")
 
@@ -389,6 +394,9 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInf
         add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_PDB_FILE:${PROJECT_NAME}> "${ZIP_DIR}/SKSE/Plugins/")
 endif()
+
+add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/Docs" "${ZIP_DIR}/Docs")
 
 set(TARGET_ZIP "${PROJECT_NAME}_${PROJECT_VERSION}.7z")
 message("Zipping ${ZIP_DIR} to ${CMAKE_CURRENT_BINARY_DIR}/${TARGET_ZIP}.")

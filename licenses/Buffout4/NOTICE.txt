@@ -1,0 +1,2 @@
+Parts of src/Crash/Introspection/Introspection.cpp come from Buffout4 by fudgyduff:
+https://github.com/clayne/Buffout4

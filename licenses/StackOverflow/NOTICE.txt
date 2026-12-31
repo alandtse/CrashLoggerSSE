@@ -1,0 +1,3 @@
+src/Crash/PDB/PdbHandler.cpp contains code from Stack Overflow, marked CC-BY-SA-4.0:
+https://stackoverflow.com/questions/6284524/bstr-to-stdstring-stdwstring-and-vice-versa
+https://stackoverflow.com/questions/68412597/determining-source-code-filename-and-line-for-function-using-visual-studio-pdb

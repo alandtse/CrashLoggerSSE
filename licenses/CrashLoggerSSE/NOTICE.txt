@@ -1,0 +1,1 @@
+CrashLogger is based on code under the MIT license; this is that license.
